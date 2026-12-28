@@ -723,6 +723,26 @@ impl Shell {
         );
     }
 
+    /// Apply a confirmed `pin` reply, invalidate older in-flight `GetConfig`
+    /// reads, and advance `loaded_revision` only when no intervening hub edit was missed.
+    pub(super) fn accept_pin(&self, sent: Option<String>, advertised: Option<u64>) {
+        self.save_gen.set(self.save_gen.get() + 1);
+        let dirty = {
+            let mut st = self.state.borrow_mut();
+            st.apply_pin(sent);
+            st.dirty
+        };
+        let next = if dirty {
+            None
+        } else {
+            match (self.loaded_revision.get(), advertised) {
+                (Some(cur), Some(adv)) if cur == adv || cur.wrapping_add(1) == adv => Some(adv),
+                _ => None,
+            }
+        };
+        self.loaded_revision.set(next);
+    }
+
     /// `set_config` gönderir; `apply` dönen config'i yerel duruma işler.
     fn store(
         self: &Rc<Self>,
@@ -767,7 +787,9 @@ impl Shell {
                             .and_then(|c| serde_json::from_value(c.clone()).ok())
                         {
                             Some(returned) => {
+                                let rev = d.get("config_revision").and_then(|v| v.as_u64());
                                 apply(&mut sh.state.borrow_mut(), returned);
+                                sh.loaded_revision.set(rev);
                                 sh.seen.replace(None);
                                 sh.set_apply(sh.applied_or_unsaved());
                                 sh.refresh_all();

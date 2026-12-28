@@ -577,10 +577,14 @@ impl Hub {
                     PipeResponse::err(format!("Profil bulunamadı: {n}"))
                 }
                 name => {
-                    self.cfg.pinned_profile = name;
-                    self.save_config();
+                    if self.cfg.pinned_profile != name {
+                        self.cfg.pinned_profile = name;
+                        self.save_config();
+                    }
                     self.evaluate_foreground();
-                    PipeResponse::ok_empty()
+                    PipeResponse::ok(serde_json::json!({
+                        "config_revision": self.config_revision
+                    }))
                 }
             },
             PipeRequest::KillHelper => match guard::terminate_helpers() {
@@ -719,7 +723,11 @@ impl Hub {
         self.active_profile = None;
         self.evaluate_foreground();
         self.refresh_tray();
-        PipeResponse::ok(serde_json::json!({ "config": &self.cfg, "warnings": warnings }))
+        PipeResponse::ok(serde_json::json!({
+            "config": &self.cfg,
+            "warnings": warnings,
+            "config_revision": self.config_revision,
+        }))
     }
 
     /// Ayar penceresini (`--ui`, ayrı süreç) açar; zaten çalışıyorsa ikincisini başlatmaz.
@@ -752,14 +760,19 @@ impl Hub {
                 // Menü açıkken ayarlar değişmiş olabilir: seçim, menünün ad listesinden çözülür.
                 let name = names.get(i).filter(|n| self.cfg.profile(n).is_some());
                 if let Some(name) = name {
-                    self.cfg.pinned_profile = Some(name.clone());
-                    self.save_config();
+                    let next = Some(name.clone());
+                    if self.cfg.pinned_profile != next {
+                        self.cfg.pinned_profile = next;
+                        self.save_config();
+                    }
                     self.evaluate_foreground();
                 }
             }
             tray::MenuChoice::Auto => {
-                self.cfg.pinned_profile = None;
-                self.save_config();
+                if self.cfg.pinned_profile.is_some() {
+                    self.cfg.pinned_profile = None;
+                    self.save_config();
+                }
                 self.evaluate_foreground();
             }
             tray::MenuChoice::Autostart => {
