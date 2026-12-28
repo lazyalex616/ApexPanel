@@ -30,6 +30,7 @@ impl fmt::Display for ClientError {
 pub struct PipeClient {
     file: File,
     buf: Vec<u8>,
+    broken: bool,
 }
 
 fn open(name: &str) -> std::io::Result<File> {
@@ -61,22 +62,40 @@ impl PipeClient {
         Ok(PipeClient {
             file,
             buf: Vec::new(),
+            broken: false,
         })
     }
 
     pub fn request(&mut self, req: &PipeRequest) -> Result<PipeResponse, ClientError> {
+        if self.broken {
+            return Err(ClientError::Io("bağlantı kapandı".into()));
+        }
         let mut line = serde_json::to_vec(req).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        if line.len() > crate::pipe::MAX_LINE {
+            return Err(ClientError::Protocol(
+                "istek 64 KiB yerel iletişim sınırını aşıyor".into(),
+            ));
+        }
         line.push(b'\n');
-        self.file
-            .write_all(&line)
-            .and_then(|_| self.file.flush())
-            .map_err(|e| ClientError::Io(e.to_string()))?;
+        if let Err(e) = self.file.write_all(&line).and_then(|_| self.file.flush()) {
+            self.broken = true;
+            self.buf.clear();
+            return Err(ClientError::Io(e.to_string()));
+        }
         match read_line(&mut self.file, &mut self.buf) {
             Line::Got(bytes) => {
                 serde_json::from_slice(&bytes).map_err(|e| ClientError::Protocol(e.to_string()))
             }
-            Line::TooLong => Err(ClientError::Protocol("satır çok uzun".into())),
-            Line::Eof => Err(ClientError::Io("bağlantı kapandı".into())),
+            Line::TooLong => {
+                self.broken = true;
+                self.buf.clear();
+                Err(ClientError::Protocol("satır çok uzun".into()))
+            }
+            Line::Eof => {
+                self.broken = true;
+                self.buf.clear();
+                Err(ClientError::Io("bağlantı kapandı".into()))
+            }
         }
     }
 }
@@ -116,5 +135,68 @@ mod tests {
             PipeClient::connect(&name),
             Err(ClientError::NoServer)
         ));
+    }
+
+    #[test]
+    fn oversized_request_rejected_before_io_and_broken_stream_not_reused() {
+        use crate::config::{Config, Profile};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let name = format!(r"\\.\pipe\ApexPanel-client-cap-{}", std::process::id());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = calls.clone();
+        let mut srv_huge = Config::default();
+        for i in 0..450 {
+            srv_huge.profiles.push(Profile {
+                name: format!("Profil-{i:04}-uzun-ad"),
+                ..Profile::default()
+            });
+        }
+        let mut srv = spawn(&name, move |req| match req {
+            PipeRequest::GetConfig => crate::hub::get_config_response(&srv_huge),
+            _ => {
+                if calls2.fetch_add(1, Ordering::SeqCst) == 0 {
+                    PipeResponse::from_data(Ok(StatusData {
+                        battery: Some(88),
+                        ..Default::default()
+                    }))
+                } else {
+                    PipeResponse::err("x".repeat(crate::pipe::MAX_LINE + 64))
+                }
+            }
+        })
+        .unwrap();
+
+        let mut c = PipeClient::connect(&name).unwrap();
+        // Oversized hub GetConfig returns a bounded structured error without breaking the pipe.
+        let get_err = c.request(&PipeRequest::GetConfig).unwrap();
+        assert!(!get_err.ok);
+
+        let mut huge = Config::default();
+        for i in 0..450 {
+            huge.profiles.push(Profile {
+                name: format!("Profil-{i:04}-uzun-ad"),
+                ..Profile::default()
+            });
+        }
+        let r = c.request(&PipeRequest::SetConfig {
+            config: Box::new(huge),
+        });
+        assert!(matches!(r, Err(ClientError::Protocol(_))), "{r:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "oversized request must not hit pipe");
+
+        // Connection remains healthy after pre-send rejection.
+        let ok = c.request(&PipeRequest::Status).unwrap();
+        assert!(ok.ok);
+
+        // After a framing overflow from a raw server, direct reuse fails closed instead of desyncing.
+        let overflow = c.request(&PipeRequest::Status);
+        assert!(matches!(overflow, Err(ClientError::Protocol(_))));
+        let reused = c.request(&PipeRequest::Status);
+        assert!(matches!(reused, Err(ClientError::Io(_))));
+
+        drop(c);
+        srv.stop();
     }
 }
