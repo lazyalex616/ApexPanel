@@ -160,6 +160,7 @@ pub fn banner_view(
 pub enum Apply {
     Idle,
     Pending,
+    DeferredAsleep,
     Applied { hour: u8, minute: u8 },
     Unsaved,
     Failed,
@@ -262,13 +263,19 @@ pub fn status_view(apply: &Apply, connected: bool, detail_above: bool) -> Status
             actions: false,
             save: false,
         },
+        Apply::DeferredAsleep if connected => StatusView {
+            text: "Fare uyuyor · değişiklikler kaydedildi, uyanınca uygulanır".into(),
+            kind: 0,
+            actions: false,
+            save: false,
+        },
         Apply::Idle if connected => StatusView {
             text: String::new(),
             kind: 0,
             actions: false,
             save: false,
         },
-        Apply::Idle | Apply::Applied { .. } => StatusView {
+        Apply::Idle | Apply::DeferredAsleep | Apply::Applied { .. } => StatusView {
             text: "Bağlı değil · değişiklikler kaydedilir, fare bağlanınca uygulanır".into(),
             kind: 0,
             actions: false,
@@ -668,6 +675,19 @@ mod tests {
         let off = status_view(&Apply::Applied { hour: 1, minute: 1 }, false, false);
         assert_eq!(
             off.text,
+            "Bağlı değil · değişiklikler kaydedilir, fare bağlanınca uygulanır"
+        );
+        let asleep = status_view(&Apply::DeferredAsleep, true, false);
+        assert_eq!(
+            (asleep.text.as_str(), asleep.kind, asleep.actions),
+            (
+                "Fare uyuyor · değişiklikler kaydedildi, uyanınca uygulanır",
+                0,
+                false
+            )
+        );
+        assert_eq!(
+            status_view(&Apply::DeferredAsleep, false, false).text,
             "Bağlı değil · değişiklikler kaydedilir, fare bağlanınca uygulanır"
         );
         assert_eq!(status_view(&Apply::Idle, true, false).text, "");
