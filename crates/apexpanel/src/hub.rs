@@ -196,6 +196,7 @@ pub(crate) fn kill_error_text(err: KillError) -> &'static str {
 struct Hub {
     hwnd: HWND,
     cfg: Config,
+    config_revision: u64,
     cfg_path: PathBuf,
     exe: PathBuf,
     /// Ayar dosyası bozuk: asla kaydetme.
@@ -318,6 +319,8 @@ impl Hub {
     }
 
     fn save_config(&mut self) {
+        // The in-memory snapshot has changed even if persistence fails.
+        self.config_revision = self.config_revision.wrapping_add(1);
         if self.config_broken {
             return;
         }
@@ -542,6 +545,7 @@ impl Hub {
             dpi_stages: d.dpi_stages,
             active_stage: d.active_stage,
             config_broken: self.config_broken,
+            config_revision: Some(self.config_revision),
             last_error: self.last_error.clone(),
             via_receiver: self.device.as_ref().map(|d| d.screen),
         }
@@ -710,6 +714,7 @@ impl Hub {
         foreground::set_delay(new.switch_delay_ms);
         self.alerter = BatteryAlerter::new(&new.battery.thresholds);
         self.cfg = new;
+        self.config_revision = self.config_revision.wrapping_add(1);
         self.config_broken = false;
         self.active_profile = None;
         self.evaluate_foreground();
@@ -1086,6 +1091,11 @@ pub fn run(
         clock: ClockCtl::default(),
         hwnd,
         alerter: BatteryAlerter::new(&cfg.battery.thresholds),
+        // A restarted hub can be observed without an intervening failed poll.
+        config_revision: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64,
         cfg,
         cfg_path,
         exe,

@@ -2168,6 +2168,7 @@ mod tests {
             loading: Cell::new(false),
             saving: Cell::new(false),
             save_gen: Cell::new(0),
+            loaded_revision: Cell::new(None),
             background_running: Cell::new(false),
             status_failed: Cell::new(false),
             active_profile: RefCell::new(String::new()),
@@ -2231,6 +2232,69 @@ mod tests {
             counts: [1, 1, 1],
             source_frames: 1,
         }
+    }
+
+    #[test]
+    fn only_an_accepted_config_response_acknowledges_its_revision() {
+        use crate::ipc::PipeResponse;
+
+        init_test_platform();
+        let win = AppWindow::new().unwrap();
+        let sh = test_shell(&win);
+        sh.loaded.set(true);
+        let request = || {
+            let id = sh.next_id.get();
+            sh.load_config(Some(42));
+            let callback = sh.pending.borrow_mut().remove(&id).unwrap();
+            let sh = sh.clone();
+            move |reply| callback(&sh, reply)
+        };
+        let ok = || Ok(PipeResponse::from_data(Ok(crate::config::Config::default())));
+        request()(Err(ClientError::NoServer));
+        assert_eq!(sh.loaded_revision.get(), None);
+        let stale = request();
+        sh.save_gen.set(1);
+        stale(ok());
+        assert_eq!(sh.loaded_revision.get(), None);
+        let late = request();
+        sh.state.borrow_mut().dirty = true;
+        late(ok());
+        assert_eq!(sh.loaded_revision.get(), None);
+        sh.state.borrow_mut().dirty = false;
+        request()(ok());
+        assert_eq!(sh.loaded_revision.get(), Some(42));
+    }
+
+    #[test]
+    fn unchanged_config_skips_fetch_until_recovery_or_revision_change() {
+        use super::super::needs_config;
+        assert!(needs_config(None, None));
+        assert!(needs_config(Some(7), None));
+        assert!(needs_config(None, Some(7)));
+        assert!(needs_config(Some(7), Some(8)));
+        assert!(!needs_config(Some(7), Some(7)));
+
+        init_test_platform();
+        let win = AppWindow::new().unwrap();
+        let sh = test_shell(&win);
+        sh.loaded.set(true);
+        let status = || StatusData {
+            config_revision: Some(7),
+            ..Default::default()
+        };
+        sh.loaded_revision.set(Some(7));
+        sh.handle_status(Ok(status()));
+        assert!(!sh.loading.get());
+        sh.handle_status(Err(ClientError::NoServer));
+        assert_eq!(sh.loaded_revision.get(), None);
+        sh.state.borrow_mut().dirty = true;
+        sh.handle_status(Ok(status()));
+        assert!(!sh.loading.get());
+        assert_eq!(sh.loaded_revision.get(), None);
+        sh.state.borrow_mut().dirty = false;
+        sh.handle_status(Ok(status()));
+        assert!(sh.loading.get());
+        assert_eq!(sh.loaded_revision.get(), None);
     }
 
     #[test]
