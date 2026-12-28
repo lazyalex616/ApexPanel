@@ -4,7 +4,8 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 
@@ -61,6 +62,115 @@ pub fn pick_media(owner: Option<HWND>) -> Option<String> {
         "Resim ya da GIF seç\0",
     );
     pick(owner, filter, title)
+}
+
+pub fn save_png(owner: Option<HWND>, suggested: &str) -> Option<String> {
+    let filter = crate::i18n::pick(
+        "PNG image (*.png)\0*.png\0\0",
+        "PNG 图片 (*.png)\0*.png\0\0",
+        "PNG resmi (*.png)\0*.png\0\0",
+    );
+    let title = crate::i18n::pick(
+        "Export 128×128 PNG\0",
+        "导出 128×128 PNG\0",
+        "128×128 PNG dışa aktar\0",
+    );
+    save(owner, filter, title, "png\0", suggested)
+}
+
+#[allow(dead_code)]
+pub fn pick_toml(owner: Option<HWND>) -> Option<String> {
+    let filter = crate::i18n::pick(
+        "TOML profile (*.toml)\0*.toml\0\0",
+        "TOML 配置文件 (*.toml)\0*.toml\0\0",
+        "TOML profili (*.toml)\0*.toml\0\0",
+    );
+    let title = crate::i18n::pick(
+        "Import profile (.toml)\0",
+        "导入配置 (.toml)\0",
+        "Profil içe aktar (.toml)\0",
+    );
+    pick(owner, filter, title)
+}
+
+#[allow(dead_code)]
+pub fn save_toml(owner: Option<HWND>, suggested: &str) -> Option<String> {
+    let filter = crate::i18n::pick(
+        "TOML profile (*.toml)\0*.toml\0\0",
+        "TOML 配置文件 (*.toml)\0*.toml\0\0",
+        "TOML profili (*.toml)\0*.toml\0\0",
+    );
+    let title = crate::i18n::pick(
+        "Export profile (.toml)\0",
+        "导出配置 (.toml)\0",
+        "Profil dışa aktar (.toml)\0",
+    );
+    save(owner, filter, title, "toml\0", suggested)
+}
+
+pub(crate) fn sanitize_suggested_filename(raw: &str, fallback: &str, ext: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
+            {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = cleaned.trim().trim_matches('.');
+    let base = if stem.is_empty() { fallback } else { stem };
+    let suffix = format!(".{ext}");
+    if base.to_ascii_lowercase().ends_with(&suffix) {
+        base.to_string()
+    } else {
+        format!("{base}{suffix}")
+    }
+}
+
+fn save(
+    owner: Option<HWND>,
+    filter: &str,
+    title: &str,
+    def_ext: &str,
+    suggested: &str,
+) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    for (dst, u) in buf
+        .iter_mut()
+        .take(1023)
+        .zip(suggested.encode_utf16())
+    {
+        *dst = u;
+    }
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let title: Vec<u16> = title.encode_utf16().collect();
+    let def_ext: Vec<u16> = def_ext.encode_utf16().collect();
+    let _modal = ModalGuard::enter();
+    // SAFETY: OPENFILENAMEW tümüyle sıfırlanıp ardından gerekli alanlar dolduruluyor; işaret
+    // edilen tamponlar çağrı boyunca yaşıyor.
+    let ok = unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner.unwrap_or(null_mut());
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.lpstrDefExt = def_ext.as_ptr();
+        ofn.lpstrInitialDir = null();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        GetSaveFileNameW(&mut ofn)
+    };
+    if ok == 0 {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
 }
 
 /// `filter` ve `title` sıfır sonlandırmalı (filtre çift sıfırlı) olmalı.

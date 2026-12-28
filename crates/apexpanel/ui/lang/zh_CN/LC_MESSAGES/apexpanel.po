@@ -893,3 +893,36 @@ msgstr "传感器 X 轴灵敏度"
 
 msgid "Sensor Y sensitivity"
 msgstr "传感器 Y 轴灵敏度"
+
+msgid "Templates…"
+msgstr "模板…"
+
+msgid "Export PNG"
+msgstr "导出 PNG"
+
+msgid "Crisp (QR)"
+msgstr "清晰像素 (二维码)"
+
+msgid "Templates"
+msgstr "屏幕模板"
+
+msgid "Save current screen layout as a reusable local template, or switch between saved templates."
+msgstr "将当前屏幕排版保存为本地模板，或在已保存的模板间快速切换。"
+
+msgid "Template name (up to 32 characters)"
+msgstr "模板名称（最多 32 个字符）"
+
+msgid "Save template"
+msgstr "保存模板"
+
+msgid "No saved templates yet."
+msgstr "暂无已保存的模板。"
+
+msgid "Auto"
+msgstr "自动"
+
+msgid "Current"
+msgstr "当前"
+
+msgid "Load"
+msgstr "载入"

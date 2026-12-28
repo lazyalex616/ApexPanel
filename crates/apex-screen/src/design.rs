@@ -19,6 +19,9 @@ pub struct Background {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     pub fit: Fit,
+    /// Keskin piksel / QR kipi: büyük resimleri bulanık `thumbnail` yerine en yakın komşuyla ölçekler.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub crisp: bool,
     /// Yüzde: 100..=800 (çizimde kırpılır).
     pub zoom: u16,
     pub offset_x: i16,
@@ -31,6 +34,7 @@ impl Default for Background {
             color: [0, 0, 0],
             image: None,
             fit: Fit::Contain,
+            crisp: false,
             zoom: 100,
             offset_x: 0,
             offset_y: 0,
@@ -115,6 +119,7 @@ mod tests {
                 color: [10, 20, 30],
                 image: Some(r"C:\resimler\arka.png".into()),
                 fit: Fit::Cover,
+                crisp: false,
                 zoom: 150,
                 offset_x: -5,
                 offset_y: 12,
@@ -173,5 +178,11 @@ mod tests {
         assert_eq!(partial.widgets.len(), 1);
         assert_eq!(partial.widgets[0].kind, WidgetKind::Dpi);
         assert_eq!(partial.widgets[0].size, 16);
+
+        let mut crisp_design = design;
+        crisp_design.background.crisp = true;
+        let crisp_toml = toml::to_string_pretty(&crisp_design).unwrap();
+        assert!(crisp_toml.contains("crisp = true"), "{crisp_toml}");
+        assert_eq!(toml::from_str::<Design>(&crisp_toml).unwrap(), crisp_design);
     }
 }

@@ -3,7 +3,9 @@
 
 use super::client::ClientError;
 use super::model::{self, Drag, EditState};
-use super::{filedlg, view, AppWindow, ScreenState, ScreenThumb, Shell, ShellState};
+use super::{
+    filedlg, view, AppWindow, ScreenState, ScreenTemplateRow, ScreenThumb, Shell, ShellState,
+};
 use crate::ipc::{PipeRequest, ScreenStatus, StatusData};
 use apex_proto::screen::Rect;
 use apex_screen::{Background, Design, Fit, GifQuality, Renderer, Values, WidgetKind};
@@ -108,6 +110,7 @@ struct Placement {
 pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
     let g = win.global::<ScreenState>();
     set_thumbs(&g, &[]);
+    g.set_templates(ModelRc::new(VecModel::<ScreenTemplateRow>::default()));
 
     let s = sh.clone();
     g.on_shown(move || {
@@ -559,6 +562,122 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
         }
         sync_send(&s);
     });
+    let s = sh.clone();
+    g.on_picture_crisp_toggled(move |on| {
+        if screen_locked(&s) {
+            return;
+        }
+        edit(&s, |st| {
+            let i = st.picture_design();
+            st.edit_screen(|c| c.designs[i].background.crisp = on);
+        });
+    });
+    let s = sh.clone();
+    g.on_export_png(move || {
+        if screen_locked(&s) {
+            return;
+        }
+        let rgb = match export_current_rgb(&s) {
+            Ok(rgb) => rgb,
+            Err(e) => {
+                s.info(e, true);
+                return;
+            }
+        };
+        let base_name = if is_gif(&s) {
+            s.screen
+                .gif
+                .borrow()
+                .as_ref()
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| "preview".into())
+        } else {
+            s.state
+                .borrow()
+                .design()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "screen".into())
+        };
+        let suggested = filedlg::sanitize_suggested_filename(&base_name, "screen-128x128", "png");
+        let Some(dst) = filedlg::save_png(filedlg::active_window(), &suggested) else {
+            return;
+        };
+        match write_png_128(Path::new(&dst), &rgb) {
+            Ok(()) => {
+                let msg = match crate::i18n::locale() {
+                    crate::i18n::Locale::En => format!("Exported 128×128 PNG to {dst}"),
+                    crate::i18n::Locale::ZhCn => format!("已导出 128×128 PNG：{dst}"),
+                    crate::i18n::Locale::Tr => format!("128×128 PNG dışa aktarıldı: {dst}"),
+                };
+                s.info(msg, false);
+            }
+            Err(e) => s.info(e, true),
+        }
+    });
+    let s = sh.clone();
+    g.on_template_saved(move |name| {
+        if screen_locked(&s) {
+            return;
+        }
+        let Some(win) = s.win.upgrade() else {
+            return;
+        };
+        let res = s.state.borrow_mut().save_design_as(name.as_str());
+        let g = win.global::<ScreenState>();
+        match res {
+            Ok(saved_name) => {
+                g.set_template_error("".into());
+                g.set_template_draft("".into());
+                clear_gif_selection(&s);
+                s.refresh_all();
+                let msg = match crate::i18n::locale() {
+                    crate::i18n::Locale::En => format!("Saved template \"{saved_name}\"."),
+                    crate::i18n::Locale::ZhCn => format!("已保存屏幕模板“{saved_name}”。"),
+                    crate::i18n::Locale::Tr => format!("\"{saved_name}\" şablonu kaydedildi."),
+                };
+                s.info(msg, false);
+            }
+            Err(e) => g.set_template_error(e.into()),
+        }
+    });
+    let s = sh.clone();
+    g.on_template_selected(move |i| {
+        if screen_locked(&s) {
+            return;
+        }
+        let idx = usize::try_from(i).unwrap_or(usize::MAX);
+        let switched = s.state.borrow_mut().select_design(idx);
+        if switched {
+            *s.screen.picture_name.borrow_mut() = None;
+            clear_gif_selection(&s);
+            if let Some(win) = s.win.upgrade() {
+                win.global::<ScreenState>().set_template_error("".into());
+            }
+            s.refresh_all();
+        }
+    });
+    let s = sh.clone();
+    g.on_template_deleted(move |i| {
+        if screen_locked(&s) {
+            return;
+        }
+        let idx = usize::try_from(i).unwrap_or(usize::MAX);
+        let res = s.state.borrow_mut().delete_design_at(idx);
+        match res {
+            Ok(()) => {
+                *s.screen.picture_name.borrow_mut() = None;
+                if let Some(win) = s.win.upgrade() {
+                    win.global::<ScreenState>().set_template_error("".into());
+                }
+                s.refresh_all();
+            }
+            Err(e) => {
+                if let Some(win) = s.win.upgrade() {
+                    win.global::<ScreenState>().set_template_error(e.into());
+                }
+            }
+        }
+    });
 
     let s = sh.clone();
     win.window().on_winit_window_event(move |_, event| {
@@ -615,6 +734,18 @@ pub fn refresh(sh: &Shell, win: &AppWindow, st: &EditState, ready: bool) {
     g.set_auto_on(cfg.auto_design.is_some());
     g.set_clock_sync(cfg.clock_sync);
     let picture = st.design();
+    let active_design_name = picture.map(|d| d.name.as_str()).unwrap_or("");
+    let tpl_rows: Vec<ScreenTemplateRow> = cfg
+        .designs
+        .iter()
+        .map(|d| ScreenTemplateRow {
+            name: d.name.as_str().into(),
+            selected: !g.get_show_gif() && d.name == active_design_name,
+            is_auto: cfg.auto_design.as_deref() == Some(d.name.as_str()),
+        })
+        .collect();
+    super::sync_model(g.get_templates(), &tpl_rows);
+    g.set_picture_crisp(picture.is_some_and(|d| d.background.crisp));
     let image = picture.and_then(|d| d.background.image.as_deref());
     g.set_has_picture(image.is_some() || picture.is_some_and(|d| !d.widgets.is_empty()));
     let name = if g.get_show_gif() {
@@ -816,6 +947,64 @@ fn render(renderer: &mut Renderer, design: &Design, values: &Values) -> (Image, 
     let out = renderer.render(design, values);
     let buffer = SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(&out.rgb, 128, 128);
     (Image::from_rgb8(buffer), out.warnings.join("\n"))
+}
+
+pub(crate) fn export_current_rgb(sh: &Shell) -> Result<Vec<u8>, String> {
+    if is_gif(sh) {
+        let gif = sh.screen.gif.borrow();
+        let state = gif.as_ref().ok_or_else(|| {
+            crate::i18n::pick(
+                "No image selected to export",
+                "当前没有可导出的画面",
+                "Dışa aktarılacak görüntü yok",
+            )
+            .to_string()
+        })?;
+        let first = state.first.as_ref().ok_or_else(|| {
+            crate::i18n::pick(
+                "GIF preview is still loading",
+                "GIF 预览正在加载中",
+                "GIF önizlemesi henüz hazır değil",
+            )
+            .to_string()
+        })?;
+        return Ok(apex_screen::render_placed(
+            first,
+            [0, 0, 0],
+            state.fit,
+            state.zoom,
+            state.offset_x,
+            state.offset_y,
+        ));
+    }
+    let st = sh.state.borrow();
+    let design = st.design().ok_or_else(|| {
+        crate::i18n::pick(
+            "No image selected to export",
+            "当前没有可导出的画面",
+            "Dışa aktarılacak görüntü yok",
+        )
+        .to_string()
+    })?;
+    let values = sh.screen.live.borrow();
+    let mut slot = sh.screen.renderer.borrow_mut();
+    if slot.is_none() {
+        *slot = Some(Renderer::new()?);
+    }
+    Ok(slot.as_mut().unwrap().render(design, &values).rgb)
+}
+
+pub(crate) fn write_png_128(path: &Path, rgb: &[u8]) -> Result<(), String> {
+    if rgb.len() != 128 * 128 * 3 {
+        return Err("invalid 128x128 RGB buffer".into());
+    }
+    image::save_buffer(path, rgb, 128, 128, image::ExtendedColorType::Rgb8).map_err(|e| {
+        match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Could not export PNG: {e}"),
+            crate::i18n::Locale::ZhCn => format!("无法导出 PNG：{e}"),
+            crate::i18n::Locale::Tr => format!("PNG dışa aktarılamadı: {e}"),
+        }
+    })
 }
 
 /// GIF önizlemesi: ilk karenin bellekteki kopyası, cihaza gidecek kareyle aynı
@@ -2933,5 +3122,47 @@ mod tests {
         );
         assert_eq!(g.get_send_tone(), 3);
         assert!(g.get_send_text().as_str().contains("Saat eşitlenemedi"));
+    }
+
+    #[test]
+    fn screen_templates_crisp_toggle_and_128x128_png_export_work_offline() {
+        super::super::test_platform::init();
+        let win = AppWindow::new().unwrap();
+        let sh = test_shell(&win);
+        install(&sh, &win);
+        sh.refresh_all();
+
+        // Add overlay widget, enable crisp QR mode, and save as two named templates.
+        sh.state.borrow_mut().chip_clicked(WidgetKind::Dpi, String::new());
+        win.global::<ScreenState>().invoke_picture_crisp_toggled(true);
+        win.global::<ScreenState>().invoke_template_saved("QR Kartı".into());
+        assert_eq!(sh.state.borrow().selected_design, "QR Kartı");
+        assert!(sh.state.borrow().design().unwrap().background.crisp);
+
+        sh.state.borrow_mut().chip_clicked(WidgetKind::Date, String::new());
+        win.global::<ScreenState>().invoke_template_saved("Pano 2".into());
+        assert_eq!(sh.state.borrow().design_names(), vec!["Resim", "QR Kartı", "Pano 2"]);
+
+        // Switching back to template index 0 ("Resim") restores its untouched single-widget layout,
+        // while switching to index 1 ("QR Kartı") keeps its 2-widget edit.
+        win.global::<ScreenState>().invoke_template_selected(0);
+        assert_eq!(sh.state.borrow().selected_design, "Resim");
+        assert_eq!(sh.state.borrow().design().unwrap().widgets.len(), 1);
+        win.global::<ScreenState>().invoke_template_selected(1);
+        assert_eq!(sh.state.borrow().selected_design, "QR Kartı");
+        assert_eq!(sh.state.borrow().design().unwrap().widgets.len(), 2);
+
+        // Local 128×128 PNG export writes exact 128×128 image without any device I/O.
+        let rgb = export_current_rgb(&sh).unwrap();
+        let out_path =
+            std::env::temp_dir().join(format!("apexpanel-export-128-{}.png", std::process::id()));
+        write_png_128(&out_path, &rgb).unwrap();
+        let dims = apex_screen::image_dimensions(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+        assert_eq!(dims, (128, 128));
+
+        // Deleting a template updates the template model cleanly.
+        win.global::<ScreenState>().invoke_template_deleted(1);
+        assert_eq!(sh.state.borrow().design_names(), vec!["Resim", "Pano 2"]);
     }
 }

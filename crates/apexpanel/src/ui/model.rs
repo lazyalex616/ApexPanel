@@ -23,6 +23,8 @@ pub struct EditState {
     pub cfg: Config,
     /// Düzenlenen profilin adı (`cfg.profiles` içinde yoksa hiçbir profil seçili sayılmaz).
     pub selected: String,
+    /// "Ekran" sayfasında düzenlenen tasarım şablonunun adı.
+    pub selected_design: String,
     pub dirty: bool,
     /// Son alınan (kaydedilmiş) config; "Geri al" buna döner.
     pub saved: Config,
@@ -33,10 +35,12 @@ pub struct EditState {
 impl EditState {
     pub fn new(cfg: Config) -> Self {
         let selected = default_selection(&cfg);
+        let selected_design = default_design_selection(&cfg);
         EditState {
             saved: cfg.clone(),
             cfg,
             selected,
+            selected_design,
             dirty: false,
             screen_widget: None,
         }
@@ -129,6 +133,9 @@ impl EditState {
     fn reload(&mut self, cfg: Config) {
         if cfg.profile(&self.selected).is_none() {
             self.selected = default_selection(&cfg);
+        }
+        if cfg.screen.design(&self.selected_design).is_none() {
+            self.selected_design = default_design_selection(&cfg);
         }
         self.saved = cfg.clone();
         self.cfg = cfg;
@@ -337,12 +344,46 @@ pub enum Drag {
     Resize { size: u8, bar: bool },
 }
 
+fn default_design_selection(cfg: &Config) -> String {
+    if let Some(auto) = cfg
+        .screen
+        .auto_design
+        .as_deref()
+        .filter(|n| cfg.screen.design(n).is_some())
+    {
+        return auto.to_string();
+    }
+    if let Some(d) = cfg.screen.designs.iter().find(|d| is_picture_name(&d.name)) {
+        return d.name.clone();
+    }
+    cfg.screen
+        .designs
+        .first()
+        .map(|d| d.name.clone())
+        .unwrap_or_default()
+}
+
 /// "Ekran" sayfasının düzenlemeleri.
 impl EditState {
-    /// Ekran sayfasının tasarımı: "Resim" (config'teki öteki tasarımlar gösterilmez, silinmez).
+    /// Ekran sayfasının etkin tasarımı: seçili şablon varsa o, yoksa "Resim" ya da ilk tasarım.
     pub fn picture_index(&self) -> Option<usize> {
-        let mut designs = self.cfg.screen.designs.iter();
-        designs.position(|d| is_picture_name(&d.name))
+        if !self.selected_design.is_empty() {
+            if let Some(i) = self
+                .cfg
+                .screen
+                .designs
+                .iter()
+                .position(|d| d.name == self.selected_design)
+            {
+                return Some(i);
+            }
+        }
+        self.cfg
+            .screen
+            .designs
+            .iter()
+            .position(|d| is_picture_name(&d.name))
+            .or_else(|| (!self.cfg.screen.designs.is_empty()).then_some(0))
     }
 
     pub fn design(&self) -> Option<&Design> {
@@ -352,6 +393,7 @@ impl EditState {
     /// Resim tasarımının dizini; yoksa düz arka planla oluşturulur.
     pub fn picture_design(&mut self) -> usize {
         if let Some(i) = self.picture_index() {
+            self.selected_design = self.cfg.screen.designs[i].name.clone();
             return i;
         }
         self.cfg.screen.designs.push(Design {
@@ -359,8 +401,85 @@ impl EditState {
             widgets: Vec::new(),
             ..Design::default()
         });
+        self.selected_design = "Resim".into();
         self.dirty = true;
         self.cfg.screen.designs.len() - 1
+    }
+
+    pub fn design_names(&self) -> Vec<String> {
+        self.cfg.screen.designs.iter().map(|d| d.name.clone()).collect()
+    }
+
+    /// Kayıtlı bir ekran şablonuna geçer (`dirty` yapmaz).
+    pub fn select_design(&mut self, idx: usize) -> bool {
+        let Some(d) = self.cfg.screen.designs.get(idx) else {
+            return false;
+        };
+        if self.selected_design == d.name {
+            return false;
+        }
+        self.selected_design = d.name.clone();
+        self.screen_widget = None;
+        true
+    }
+
+    /// Mevcut ekran tasarımını yeni bir adla şablon olarak kaydeder ve seçer.
+    pub fn save_design_as(&mut self, raw_name: &str) -> Result<String, String> {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return Err(crate::i18n::pick(
+                "Template name cannot be empty",
+                "模板名称不能为空",
+                "Şablon adı boş olamaz",
+            )
+            .into());
+        }
+        if name.chars().count() > PROFILE_NAME_MAX {
+            return Err(match crate::i18n::locale() {
+                crate::i18n::Locale::En => {
+                    format!("Template name can be at most {PROFILE_NAME_MAX} characters")
+                }
+                crate::i18n::Locale::ZhCn => {
+                    format!("模板名称不能超过 {PROFILE_NAME_MAX} 个字符")
+                }
+                crate::i18n::Locale::Tr => {
+                    format!("Şablon adı en fazla {PROFILE_NAME_MAX} karakter olabilir")
+                }
+            });
+        }
+        let mut copy = self.design().cloned().unwrap_or_default();
+        copy.name = name.to_string();
+        if let Some(existing) = self.cfg.screen.designs.iter_mut().find(|d| d.name == name) {
+            *existing = copy;
+        } else {
+            self.cfg.screen.designs.push(copy);
+        }
+        self.selected_design = name.to_string();
+        self.screen_widget = None;
+        self.dirty = true;
+        Ok(name.to_string())
+    }
+
+    /// `idx` dizinindeki ekran şablonunu siler; otomatik güncelleme ona bağlıysa kapatılır.
+    pub fn delete_design_at(&mut self, idx: usize) -> Result<(), String> {
+        if idx >= self.cfg.screen.designs.len() {
+            return Err(crate::i18n::pick(
+                "Template not found",
+                "未找到该模板",
+                "Şablon bulunamadı",
+            )
+            .into());
+        }
+        let removed = self.cfg.screen.designs.remove(idx);
+        if self.cfg.screen.auto_design.as_deref() == Some(removed.name.as_str()) {
+            self.cfg.screen.auto_design = None;
+        }
+        self.screen_widget = None;
+        if self.selected_design == removed.name {
+            self.selected_design = default_design_selection(&self.cfg);
+        }
+        self.dirty = true;
+        Ok(())
     }
 
     /// Kendiliğinden güncellemeyi `slot` yuvasındaki resim tasarımına bağlar ya da kapatır.

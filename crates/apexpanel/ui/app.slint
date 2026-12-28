@@ -18,8 +18,8 @@ import { BatteryPage, BatteryState } from "pages/battery.slint";
 export { BatteryState }
 import { AboutPage, AboutRestoreDialog, AboutState } from "pages/about.slint";
 export { AboutState }
-import { ScreenPage, ScreenAdvancedDialog, ScreenEraseDialog, ScreenState, ScreenThumb } from "pages/screen.slint";
-export { ScreenState, ScreenThumb }
+import { ScreenPage, ScreenAdvancedDialog, ScreenEraseDialog, ScreenTemplatesDialog, ScreenState, ScreenThumb, ScreenTemplateRow } from "pages/screen.slint";
+export { ScreenState, ScreenThumb, ScreenTemplateRow }
 export { SetupWindow, SetupState } from "setup.slint";
 
 export component AppWindow inherits Window {
@@ -40,10 +40,11 @@ export component AppWindow inherits Window {
 
     property <bool> compact: root.width < 1046px || root.height < 552px;
 
-    // 0 yok, 1 profil ad girişi, 2 profil silme, 3 yedekten geri yükle, 4 ekran gelişmiş, 5 ekran silme.
+    // 0 yok, 1 profil ad girişi, 2 profil silme, 3 yedekten geri yükle, 4 ekran gelişmiş, 5 ekran silme, 6 ekran şablonları.
     property <int> modal-id: ProfilesState.dialog-mode == 4 ? 2
         : ProfilesState.dialog-mode != 0 ? 1
         : AboutState.restore-confirm ? 3
+        : ScreenState.overlay == 3 ? 6
         : ScreenState.overlay == 2 ? 5
         : ScreenState.overlay == 1 ? 4 : 0;
     property <int> open-modal: 0;
@@ -57,12 +58,14 @@ export component AppWindow inherits Window {
         if (self.open-modal == 3) { restore-popup.close(); }
         if (self.open-modal == 4) { screen-adv-popup.close(); }
         if (self.open-modal == 5) { screen-erase-popup.close(); }
+        if (self.open-modal == 6) { screen-tpl-popup.close(); }
         self.open-modal = self.modal-id;
         if (self.open-modal == 1) { profiles-input-popup.show(); }
         if (self.open-modal == 2) { profiles-delete-popup.show(); }
         if (self.open-modal == 3) { restore-popup.show(); }
         if (self.open-modal == 4) { screen-adv-popup.show(); }
         if (self.open-modal == 5) { screen-erase-popup.show(); }
+        if (self.open-modal == 6) { screen-tpl-popup.show(); }
     }
 
     changed modal-id => { self.sync-modal(); }
@@ -382,5 +385,14 @@ export component AppWindow inherits Window {
         close-policy: PopupClosePolicy.no-auto-close;
         forward-focus: se-dlg;
         se-dlg := ScreenEraseDialog { }
+    }
+    screen-tpl-popup := PopupWindow {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        close-policy: PopupClosePolicy.no-auto-close;
+        forward-focus: st-dlg;
+        st-dlg := ScreenTemplatesDialog { }
     }
 }

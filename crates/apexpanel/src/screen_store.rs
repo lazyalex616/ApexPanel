@@ -118,12 +118,12 @@ fn load_log(path: &Path, day: u32) -> WriteLog {
 /// dosyanın yolu olduğu gibi kalır (çizim uyarır).
 pub fn import_images(dir: &Path, designs: &mut [Design]) -> Vec<String> {
     let mut warnings = Vec::new();
-    let mut import = |path: &mut String| {
+    let mut import = |path: &mut String, crisp: bool| {
         let src = Path::new(path.as_str());
         if path.is_empty() || src.starts_with(dir) || !src.is_file() {
             return;
         }
-        match copy_image(dir, src) {
+        match copy_image(dir, src, crisp) {
             Ok(Some(copy)) => *path = copy.to_string_lossy().into_owned(),
             Ok(None) => {}
             Err(e) => warnings.push(match crate::i18n::locale() {
@@ -134,12 +134,13 @@ pub fn import_images(dir: &Path, designs: &mut [Design]) -> Vec<String> {
         }
     };
     for d in designs {
+        let crisp = d.background.crisp;
         if let Some(p) = &mut d.background.image {
-            import(p);
+            import(p, crisp);
         }
         for w in &mut d.widgets {
             if w.kind == WidgetKind::Image {
-                import(&mut w.text);
+                import(&mut w.text, false);
             }
         }
     }
@@ -147,8 +148,8 @@ pub fn import_images(dir: &Path, designs: &mut [Design]) -> Vec<String> {
 }
 
 /// Yalnızca png/jpg/gif uzantılı ve 20 MB'ı aşmayan dosya kopyalanır (`None`: atlandı).
-/// GIF dışındaki büyük resim `MAX_COPY_EDGE`'e küçültülüp PNG kaydedilir.
-fn copy_image(dir: &Path, src: &Path) -> io::Result<Option<PathBuf>> {
+/// GIF dışındaki büyük resim `MAX_COPY_EDGE`'e küçültülüp PNG kaydedilir (`crisp` açıksa en yakın komşu).
+fn copy_image(dir: &Path, src: &Path, crisp: bool) -> io::Result<Option<PathBuf>> {
     let ext = src
         .extension()
         .and_then(|e| e.to_str())
@@ -160,13 +161,15 @@ fn copy_image(dir: &Path, src: &Path) -> io::Result<Option<PathBuf>> {
         return Ok(None);
     }
     let data = std::fs::read(src)?;
-    let dst = dir.join(format!("img-{:016x}.{ext}", fnv(&data)));
-    if dst.is_file() {
-        return Ok(Some(dst));
-    }
+    let hash = fnv(&data);
+    let dst = dir.join(format!("img-{hash:016x}.{ext}"));
     std::fs::create_dir_all(dir)?;
     if ext != "gif" {
-        let png = dst.with_extension("png");
+        let png = if crisp {
+            dir.join(format!("img-{hash:016x}-crisp.png"))
+        } else {
+            dst.with_extension("png")
+        };
         if png.is_file() {
             return Ok(Some(png));
         }
@@ -176,12 +179,25 @@ fn copy_image(dir: &Path, src: &Path) -> io::Result<Option<PathBuf>> {
             let edge = w.max(h);
             if edge > MAX_COPY_EDGE {
                 let fit = |v: u32| (v * MAX_COPY_EDGE / edge).max(1);
-                image::imageops::thumbnail(&img, fit(w), fit(h))
+                let scaled = if crisp {
+                    image::imageops::resize(
+                        &img,
+                        fit(w),
+                        fit(h),
+                        image::imageops::FilterType::Nearest,
+                    )
+                } else {
+                    image::imageops::thumbnail(&img, fit(w), fit(h))
+                };
+                scaled
                     .save_with_format(&png, image::ImageFormat::Png)
                     .map_err(io::Error::other)?;
                 return Ok(Some(png));
             }
         }
+    }
+    if dst.is_file() {
+        return Ok(Some(dst));
     }
     std::fs::write(&dst, data)?;
     Ok(Some(dst))
@@ -1151,10 +1167,22 @@ mod tests {
     fn large_images_are_shrunk_to_png() {
         let t = Tmp::new("shrink");
         let src = t.0.join("buyuk.png");
-        image::RgbaImage::new(2048, 512).save(&src).unwrap();
-        let copy = copy_image(&t.0.join("screen"), &src).unwrap().unwrap();
+        let mut qr = image::RgbaImage::new(1500, 500);
+        for (x, y, px) in qr.enumerate_pixels_mut() {
+            let c = if ((x / 25) + (y / 25)) % 2 == 0 { 0 } else { 255 };
+            *px = image::Rgba([c, c, c, 255]);
+        }
+        qr.save(&src).unwrap();
+        let copy = copy_image(&t.0.join("screen"), &src, false).unwrap().unwrap();
         let img = apex_screen::load_image(&copy).unwrap();
-        assert_eq!(img.dimensions(), (1024, 256));
+        assert_eq!(img.dimensions(), (1024, 341));
+        let crisp_copy = copy_image(&t.0.join("screen"), &src, true).unwrap().unwrap();
+        assert_ne!(copy, crisp_copy);
+        let crisp_img = apex_screen::load_image(&crisp_copy).unwrap();
+        assert_eq!(crisp_img.dimensions(), (1024, 341));
+        assert!(crisp_img
+            .pixels()
+            .all(|p| p.0 == [0, 0, 0, 255] || p.0 == [255, 255, 255, 255]));
     }
 
     #[test]

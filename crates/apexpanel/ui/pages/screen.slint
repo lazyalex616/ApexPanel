@@ -1,10 +1,11 @@
 import { ScrollView } from "std-widgets.slint";
-import { Button, FocusRing, Hint, Icon, Label, ProgressBar, Segmented, Slider, SpinBox, TextField, Toggle } from "../widgets.slint";
+import { Button, ErrorText, FocusRing, Hint, Icon, IconButton, Label, ProgressBar, Segmented, Slider, SpinBox, TextField, Toggle } from "../widgets.slint";
 import { Card, Chip, ChipStyle, ClickCard, DialogOverlay, LoadingNote, PageHeader, Pill, SettingRow, StepHeader } from "../kit.slint";
 import { Theme } from "../theme.slint";
 import { ShellState } from "../state.slint";
 
 export struct ScreenThumb { label: string, image: image, present: bool }
+export struct ScreenTemplateRow { name: string, selected: bool, is-auto: bool }
 
 // "Ekran" sayfasının durumu. Rust (`ui/screen_page.rs`) doldurur; önizleme de Rust'ta, stand ekranını
 // çizen kodla aynı kodla çizilir. Koordinatlar ekran pikselidir (128x128).
@@ -16,6 +17,7 @@ export global ScreenState {
     in property <string> picture-name;
     in property <string> picture-warning;
     in-out property <int> picture-fit: 0;
+    in-out property <bool> picture-crisp: false;
     // Yakınlaştırma yüzdesi (%100–%400) ve GIF akıcılığı (0 Hızlı, 1 Dengeli, 2 Tüm kareler).
     in-out property <float> picture-zoom: 100;
     in-out property <int> gif-quality: 1;
@@ -63,8 +65,11 @@ export global ScreenState {
     in property <string> send-text;
     in property <int> send-tone: 1;
     in property <string> file-info;
-    // 0 yok, 1 Gelişmiş, 2 silme onayı (Slint yönetir, Rust `reset_transient`'te 0 yapar).
+    // 0 yok, 1 Gelişmiş, 2 silme onayı, 3 Şablonlar (Slint yönetir, Rust `reset_transient`'te 0 yapar).
     in-out property <int> overlay: 0;
+    in property <[ScreenTemplateRow]> templates;
+    in-out property <string> template-draft;
+    in property <string> template-error;
 
     callback shown();
     callback canvas-pressed(float, float);
@@ -95,6 +100,7 @@ export global ScreenState {
     callback media-pick();
     callback erase();
     callback picture-fit-selected(int);
+    callback picture-crisp-toggled(bool);
     callback picture-zoom-set(float);
     callback picture-zoom-released(float);
     callback picture-zoomed(int);
@@ -102,6 +108,10 @@ export global ScreenState {
     callback picture-nudged(int, int);
     callback gif-quality-selected(int);
     callback gif-send();
+    callback export-png();
+    callback template-saved(string);
+    callback template-selected(int);
+    callback template-deleted(int);
 }
 
 // Seçili öğe için 7 renk karesi (maket paleti).
@@ -512,6 +522,110 @@ export component ScreenEraseDialog inherits DialogOverlay {
     }
 }
 
+export component ScreenTemplatesDialog inherits Rectangle {
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    forward-focus: tpl-edit;
+
+    DialogOverlay {
+        title: @tr("Templates");
+        card-width: 520px;
+        dismissed => { ScreenState.overlay = 0; }
+
+        Hint {
+            text: @tr("Save current screen layout as a reusable local template, or switch between saved templates.");
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            tpl-edit := TextField {
+                horizontal-stretch: 1;
+                text <=> ScreenState.template-draft;
+                placeholder-text: @tr("Template name (up to 32 characters)");
+                accepted(t) => { ScreenState.template-saved(t); }
+            }
+            Button {
+                text: @tr("Save template");
+                primary: true;
+                enabled: ScreenState.ready && !ScreenState.busy;
+                clicked => { ScreenState.template-saved(ScreenState.template-draft); }
+            }
+        }
+
+        if ScreenState.template-error != "": ErrorText {
+            text: ScreenState.template-error;
+        }
+
+        if ScreenState.templates.length == 0: Hint {
+            text: @tr("No saved templates yet.");
+        }
+
+        if ScreenState.templates.length > 0: ScrollView {
+            height: min(220px, ScreenState.templates.length * 44px);
+            VerticalLayout {
+                spacing: 6px;
+                for row[i] in ScreenState.templates: Rectangle {
+                    height: 38px;
+                    border-radius: Theme.radius;
+                    border-width: 1px;
+                    border-color: row.selected ? Theme.accent : Theme.line;
+                    background: row.selected ? Theme.selected : Theme.bg;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 8px;
+                        spacing: 8px;
+
+                        Text {
+                            text: row.name;
+                            color: Theme.fg;
+                            font-size: 13px;
+                            font-weight: row.selected ? 600 : 400;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        if row.is-auto: Pill {
+                            tone: 1;
+                            text: @tr("Auto");
+                        }
+                        if row.selected: Pill {
+                            tone: 0;
+                            text: @tr("Current");
+                        }
+                        if !row.selected: Button {
+                            flat: true;
+                            text: @tr("Load");
+                            enabled: ScreenState.ready && !ScreenState.busy;
+                            clicked => { ScreenState.template-selected(i); }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            IconButton {
+                                icon: "\u{E74D}";
+                                label: @tr("Remove {}", row.name);
+                                enabled: ScreenState.ready && !ScreenState.busy;
+                                clicked => { ScreenState.template-deleted(i); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            padding-top: 8px;
+            alignment: end;
+            Button {
+                text: @tr("Close");
+                clicked => { ScreenState.overlay = 0; }
+            }
+        }
+    }
+}
+
 export component ScreenPage inherits Rectangle {
     // Önizleme pencereyle büyür: genişliğin ~%40'ı ve orta alanda denetimlerden kalan
     // yükseklik; 32 px adımıyla aşağı yuvarlanır, en çok 640 px. Yalnız root ölçülerinden
@@ -606,6 +720,18 @@ export component ScreenPage inherits Rectangle {
                     text: ShellState.stand ? @tr("Dock connected") : @tr("Dock disconnected");
                     tone: ShellState.stand ? 1 : 0;
                 }
+            }
+            Button {
+                icon: "\u{E8F1}";
+                text: @tr("Templates…");
+                enabled: ScreenState.ready && !ScreenState.busy;
+                clicked => { ScreenState.overlay = 3; }
+            }
+            Button {
+                icon: "\u{E74E}";
+                text: @tr("Export PNG");
+                enabled: ScreenState.ready && root.has-media && !ScreenState.busy && !ScreenState.gif-computing;
+                clicked => { ScreenState.export-png(); }
             }
             Button {
                 icon: "\u{E713}";
@@ -911,6 +1037,25 @@ export component ScreenPage inherits Rectangle {
                                             color: Theme.muted;
                                             font-size: 12px;
                                             overflow: elide;
+                                        }
+                                    }
+                                    if !ScreenState.show-gif: HorizontalLayout {
+                                        horizontal-stretch: 0;
+                                        spacing: 6px;
+                                        Text {
+                                            text: @tr("Crisp (QR)");
+                                            color: Theme.muted;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Toggle {
+                                                label: @tr("Crisp (QR)");
+                                                checked <=> ScreenState.picture-crisp;
+                                                enabled: ScreenState.ready && !ScreenState.busy;
+                                                toggled => { ScreenState.picture-crisp-toggled(self.checked); }
+                                            }
                                         }
                                     }
                                     VerticalLayout {

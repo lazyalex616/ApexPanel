@@ -893,3 +893,36 @@ msgstr "Sensör X hassasiyeti"
 
 msgid "Sensor Y sensitivity"
 msgstr "Sensör Y hassasiyeti"
+
+msgid "Templates…"
+msgstr "Şablonlar…"
+
+msgid "Export PNG"
+msgstr "PNG dışa aktar"
+
+msgid "Crisp (QR)"
+msgstr "Keskin (QR)"
+
+msgid "Templates"
+msgstr "Ekran şablonları"
+
+msgid "Save current screen layout as a reusable local template, or switch between saved templates."
+msgstr "Mevcut ekran düzenini yerel şablon olarak kaydedin ya da kayıtlı şablonlar arasında geçiş yapın."
+
+msgid "Template name (up to 32 characters)"
+msgstr "Şablon adı (en fazla 32 karakter)"
+
+msgid "Save template"
+msgstr "Şablonu kaydet"
+
+msgid "No saved templates yet."
+msgstr "Henüz kayıtlı şablon yok."
+
+msgid "Auto"
+msgstr "Otomatik"
+
+msgid "Current"
+msgstr "Etkin"
+
+msgid "Load"
+msgstr "Yükle"

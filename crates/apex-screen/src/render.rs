@@ -25,7 +25,7 @@ pub struct Rendered {
 /// Yazı tipli ve resim önbellekli çizici.
 pub struct Renderer {
     font: Font,
-    cache: HashMap<String, Result<RgbaImage, String>>,
+    cache: HashMap<(String, bool), Result<RgbaImage, String>>,
 }
 
 fn clamped_size(size: u8) -> u16 {
@@ -224,6 +224,15 @@ pub(crate) fn shrink(img: RgbaImage) -> RgbaImage {
     image::imageops::thumbnail(&img, nw, nh)
 }
 
+pub(crate) fn shrink_crisp(img: RgbaImage) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let (nw, nh) = cached_dimensions(w, h);
+    if (nw, nh) == (w, h) {
+        return img;
+    }
+    image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Nearest)
+}
+
 /// Parçacığın metin karşılığı (pil/DPI yoksa `--`).
 fn widget_text(w: &Widget, v: &Values) -> String {
     match w.kind {
@@ -269,10 +278,12 @@ impl Renderer {
         ))
     }
 
-    fn cached_image(&mut self, path: &str) -> &Result<RgbaImage, String> {
+    fn cached_image(&mut self, path: &str, crisp: bool) -> &Result<RgbaImage, String> {
         self.cache
-            .entry(path.to_string())
-            .or_insert_with(|| load_image(Path::new(path)).map(shrink))
+            .entry((path.to_string(), crisp))
+            .or_insert_with(|| {
+                load_image(Path::new(path)).map(|img| if crisp { shrink_crisp(img) } else { shrink(img) })
+            })
     }
 
     /// Resim önbelleğini boşaltır (dosya değişmiş olabilir ya da bellek geri verilecek).
@@ -333,7 +344,7 @@ impl Renderer {
             WidgetKind::BatteryBar => (w.x, w.y, 40, (size / 2).max(1)),
             WidgetKind::Image => {
                 // Yükseklik = size; genişlik en-boy oranını korur.
-                let width = match self.cached_image(&w.text) {
+                let width = match self.cached_image(&w.text, false) {
                     Ok(img) if img.height() > 0 => {
                         let width = (size as u64 * img.width() as u64 + img.height() as u64 / 2)
                             / img.height() as u64;
@@ -357,7 +368,7 @@ impl Renderer {
         fill_rect(&mut rgb, 0, 0, SCREEN_W, SCREEN_H, d.background.color);
 
         if let Some(path) = d.background.image.as_deref().filter(|s| !s.is_empty()) {
-            match self.cached_image(path) {
+            match self.cached_image(path, d.background.crisp) {
                 Ok(img) => draw_scaled_image(
                     &mut rgb,
                     img,
@@ -397,7 +408,7 @@ impl Renderer {
                 }
                 WidgetKind::Image => {
                     let (bx, by, bw, bh) = self.bounds(w, v);
-                    match self.cached_image(&w.text) {
+                    match self.cached_image(&w.text, false) {
                         Ok(img) => draw_scaled_image(
                             &mut rgb,
                             img,
@@ -530,6 +541,59 @@ mod tests {
             out.warnings
         );
         assert!(out.rgb.chunks(3).all(|p| p == [1, 2, 3].as_slice()));
+    }
+
+    #[test]
+    fn crisp_mode_preserves_binary_qr_modules_above_cache_edge() {
+        let path = std::env::temp_dir().join(format!("apex-screen-qr-{}.png", std::process::id()));
+        // 1500×1500 fine-module QR-like grid (> CACHE_EDGE 1024): thumbnail blurs module borders.
+        let mut qr = RgbaImage::new(1500, 1500);
+        for (x, y, px) in qr.enumerate_pixels_mut() {
+            let black = ((x / 3) + (y / 3)) % 2 == 0;
+            let c = if black { 0 } else { 255 };
+            *px = image::Rgba([c, c, c, 255]);
+        }
+        qr.save(&path).unwrap();
+
+        let mut r = Renderer::new().unwrap();
+        let crisp_out = r.render(
+            &Design {
+                background: Background {
+                    image: Some(path.to_string_lossy().into_owned()),
+                    crisp: true,
+                    ..Background::default()
+                },
+                ..Design::default()
+            },
+            &values(),
+        );
+        let smooth_out = r.render(
+            &Design {
+                background: Background {
+                    image: Some(path.to_string_lossy().into_owned()),
+                    crisp: false,
+                    ..Background::default()
+                },
+                ..Design::default()
+            },
+            &values(),
+        );
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            crisp_out
+                .rgb
+                .chunks_exact(3)
+                .all(|p| p == [0, 0, 0] || p == [255, 255, 255]),
+            "crisp QR mode must never introduce gray anti-aliased pixels"
+        );
+        assert!(
+            smooth_out
+                .rgb
+                .chunks_exact(3)
+                .any(|p| p != [0, 0, 0] && p != [255, 255, 255]),
+            "smooth mode blurs non-integer downscales as expected"
+        );
     }
 }
 
