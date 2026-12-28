@@ -923,8 +923,7 @@ export component ScreenPage inherits Rectangle {
                                     Segmented {
                                         label: "Akıcılık";
                                         model: ["Hızlı", "Dengeli", "Tüm kareler"];
-                                        enabled: ScreenState.ready && !ScreenState.busy
-                                            && !ScreenState.gif-computing;
+                                        enabled: ScreenState.ready && !ScreenState.busy;
                                         current-index <=> ScreenState.gif-quality;
                                         selected(i) => { ScreenState.gif-quality-selected(i); }
                                     }
