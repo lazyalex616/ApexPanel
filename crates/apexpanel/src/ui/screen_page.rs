@@ -1910,6 +1910,9 @@ fn apply_status(sh: &Shell, st: ScreenStatus) {
     g.set_erasing(st.erasing);
     set_busy(sh, st.busy, st.progress);
     finish_status_sync(sh, &win);
+    if st.busy || st.error.is_some() {
+        g.set_result("".into());
+    }
     if finished && st.error.is_none() {
         let done = if erased {
             "Ekran temizlendi."
@@ -2209,6 +2212,7 @@ mod tests {
             debounce: slint::Timer::default(),
             seen: RefCell::new(None),
             inflight: RefCell::new(None),
+            awaiting_device: Cell::new(false),
             apply: RefCell::new(view::Apply::Idle),
             banner: RefCell::new((String::new(), false, false)),
             hub_error: RefCell::new(None),
@@ -2754,5 +2758,81 @@ mod tests {
             sh.screen.gif.borrow().as_ref().unwrap().loading,
             "cancelled generation must not apply late Done event"
         );
+    }
+
+    #[test]
+    fn ui_waits_for_device_confirmation_and_clears_stale_screen_success_on_error() {
+        init_test_platform();
+        let win = AppWindow::new().unwrap();
+        let sh = test_shell(&win);
+        sh.loaded.set(true);
+        sh.state.borrow_mut().dirty = true;
+        let s_global = win.global::<ShellState>();
+
+        // 1. Asleep mouse shows deferred sleep message instead of claiming hardware apply.
+        sh.handle_status(Ok(StatusData {
+            connected: true,
+            mouse_awake: false,
+            via_receiver: Some(true),
+            profile_pending: true,
+            requested_profile: Some("Oyun".into()),
+            ..Default::default()
+        }));
+        sh.finish_or_await_device(Some(true));
+        assert!(s_global.get_status_text().as_str().contains("Fare uyuyor"));
+        assert_ne!(s_global.get_status_kind(), 1);
+
+        // 2. Waking up while still pending shows "Uygulanıyor…".
+        sh.handle_status(Ok(StatusData {
+            connected: true,
+            mouse_awake: true,
+            via_receiver: Some(true),
+            profile_pending: true,
+            requested_profile: Some("Oyun".into()),
+            ..Default::default()
+        }));
+        assert_eq!(s_global.get_status_text().as_str(), "Uygulanıyor…");
+
+        // 3. Hardware confirmation transitions to green "✓ Uygulandı".
+        sh.handle_status(Ok(StatusData {
+            connected: true,
+            mouse_awake: true,
+            via_receiver: Some(true),
+            active_profile: "Oyun".into(),
+            profile_pending: false,
+            requested_profile: Some("Oyun".into()),
+            ..Default::default()
+        }));
+        assert!(s_global.get_status_text().as_str().starts_with("✓ Uygulandı"));
+        assert_eq!(s_global.get_status_kind(), 1);
+
+        // 4. Subsequent device write failure flips status bar to error instead of keeping "✓ Uygulandı".
+        sh.finish_or_await_device(Some(true));
+        sh.handle_status(Ok(StatusData {
+            connected: true,
+            mouse_awake: true,
+            via_receiver: Some(true),
+            last_error: Some("Profil uygulanamadı: doğrulama hatası".into()),
+            ..Default::default()
+        }));
+        assert_eq!(s_global.get_status_kind(), 2);
+        assert!(s_global.get_status_text().as_str().contains("Uygulanamadı"));
+
+        // 5. A later ScreenStatus error clears any prior "✓ Gönderildi" screen result.
+        let g = win.global::<ScreenState>();
+        g.set_ready(true);
+        g.set_has_picture(true);
+        s_global.set_stand(true);
+        set_result(&sh, "✓ Gönderildi. Standın tuşuyla resim ekranına geçin.", false);
+        assert_eq!(g.get_send_tone(), 2);
+        apply_status(
+            &sh,
+            ScreenStatus {
+                error: Some("Saat eşitlenemedi: zaman aşımı".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(g.get_send_tone(), 3);
+        assert!(g.get_send_text().as_str().contains("Saat eşitlenemedi"));
     }
 }

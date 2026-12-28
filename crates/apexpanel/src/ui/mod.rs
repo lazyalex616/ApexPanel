@@ -110,6 +110,8 @@ pub struct Shell {
     seen: RefCell<Option<crate::config::Config>>,
     /// Cevabı beklenen kayıt.
     inflight: RefCell<Option<crate::config::Config>>,
+    /// Kaydedilmiş ya da seçilmiş profil için donanım doğrulaması bekleniyor mu?
+    awaiting_device: Cell<bool>,
     /// Alt durum satırının kaynağı olan son uygulama durumu.
     apply: RefCell<view::Apply>,
     /// Kullanıcıya yönelik bilgi/hata bandı: (metin, hata mı, yeniden dene düğmesi).
@@ -218,9 +220,37 @@ impl Shell {
         s.set_status_save(v.save);
     }
 
-    fn set_apply(&self, a: view::Apply) {
+    pub(super) fn set_apply(&self, a: view::Apply) {
         *self.apply.borrow_mut() = a;
         self.refresh_status_bar();
+    }
+
+    pub(super) fn poll_status_now(self: &Rc<Self>) {
+        self.request(PipeRequest::Status, |sh, res| {
+            sh.handle_status(bridge::status_from(res));
+        });
+    }
+
+    /// Kayıt ya da profil seçimi hub tarafından kabul edildiğinde donanım onayını bekler;
+    /// eski ya da sahte hub'larda (`device_pending != Some(true)`) doğrudan sonuca geçer.
+    pub(super) fn finish_or_await_device(&self, device_pending: Option<bool>) {
+        if device_pending != Some(true) {
+            self.awaiting_device.set(false);
+            self.set_apply(self.applied_or_unsaved());
+            return;
+        }
+        self.awaiting_device.set(true);
+        let unsaved = self.state.borrow().screen_unsaved();
+        if unsaved {
+            self.set_apply(view::Apply::Unsaved);
+            return;
+        }
+        let next = match self.last_status.borrow().as_ref() {
+            Some(st) if !st.connected || st.driver_conflict => view::Apply::Idle,
+            Some(st) if !st.mouse_awake => view::Apply::DeferredAsleep,
+            _ => view::Apply::Pending,
+        };
+        self.set_apply(next);
     }
 
     /// Ekran değişikliği kaydedilmemişse onu korur; yoksa uygulama saatini döndürür.
@@ -399,7 +429,12 @@ impl Shell {
                 win.global::<ShellState>().set_dirty(dirty);
                 if screen_unsaved {
                     self.set_apply(view::Apply::Unsaved);
-                } else if !matches!(*self.apply.borrow(), view::Apply::Applied { .. }) {
+                } else if !self.awaiting_device.get()
+                    && !matches!(
+                        *self.apply.borrow(),
+                        view::Apply::Applied { .. } | view::Apply::DeferredAsleep
+                    )
+                {
                     self.set_apply(view::Apply::Idle);
                 }
             }
@@ -481,8 +516,14 @@ impl Shell {
                 let profile = {
                     let last = self.last_status.borrow();
                     last.as_ref()
-                        .map(|s| s.active_profile.clone())
-                        .filter(|n| !n.is_empty())
+                        .and_then(|s| {
+                            s.requested_profile
+                                .clone()
+                                .filter(|n| !n.is_empty())
+                                .or_else(|| {
+                                    (!s.active_profile.is_empty()).then(|| s.active_profile.clone())
+                                })
+                        })
                         .or_else(|| {
                             let st = self.state.borrow();
                             (!st.cfg.default_profile.is_empty())
@@ -493,11 +534,16 @@ impl Shell {
                     self.set_apply(view::Apply::Pending);
                     self.request(PipeRequest::ApplyProfile { name }, |sh, res| {
                         match Shell::ok_data(res) {
-                            Ok(_) => {
+                            Ok(d) => {
                                 sh.info("", false);
-                                sh.set_apply(sh.applied_or_unsaved());
+                                let pending = d.get("device_pending").and_then(|v| v.as_bool());
+                                sh.finish_or_await_device(pending);
+                                if pending == Some(true) {
+                                    sh.poll_status_now();
+                                }
                             }
                             Err(e) => {
+                                sh.awaiting_device.set(false);
                                 sh.set_apply(view::Apply::Failed);
                                 sh.info_retry(format!("Uygulanamadı: {e}"));
                             }
@@ -593,6 +639,37 @@ impl Shell {
             let edit = self.state.borrow();
             overview_page::refresh(&w, &edit, st, &cv);
             about_page::refresh(&w, &edit);
+        }
+        if let Ok(st) = &r {
+            if st.last_error.as_deref().is_some_and(|e| !e.is_empty()) {
+                self.awaiting_device.set(false);
+                if !self.saving.get()
+                    && !matches!(
+                        *self.apply.borrow(),
+                        view::Apply::Blocked(_) | view::Apply::Unsaved
+                    )
+                {
+                    *self.apply.borrow_mut() = view::Apply::Failed;
+                }
+            } else if self.awaiting_device.get() && !self.saving.get() {
+                let screen_unsaved = self.state.borrow().screen_unsaved();
+                if !st.connected || st.driver_conflict {
+                    if !screen_unsaved {
+                        *self.apply.borrow_mut() = view::Apply::Idle;
+                    }
+                } else if !st.mouse_awake {
+                    if !screen_unsaved {
+                        *self.apply.borrow_mut() = view::Apply::DeferredAsleep;
+                    }
+                } else if st.profile_pending {
+                    if !screen_unsaved {
+                        *self.apply.borrow_mut() = view::Apply::Pending;
+                    }
+                } else if !st.active_profile.is_empty() {
+                    self.awaiting_device.set(false);
+                    *self.apply.borrow_mut() = self.applied_or_unsaved();
+                }
+            }
         }
         self.refresh_status_bar();
         if hub_changed {
@@ -789,11 +866,15 @@ impl Shell {
                         {
                             Some(returned) => {
                                 let rev = d.get("config_revision").and_then(|v| v.as_u64());
+                                let pending = d.get("device_pending").and_then(|v| v.as_bool());
                                 apply(&mut sh.state.borrow_mut(), returned);
                                 sh.loaded_revision.set(rev);
                                 sh.seen.replace(None);
-                                sh.set_apply(sh.applied_or_unsaved());
+                                sh.finish_or_await_device(pending);
                                 sh.refresh_all();
+                                if pending == Some(true) {
+                                    sh.poll_status_now();
+                                }
                                 let next_banner = {
                                     let current = sh.banner.borrow();
                                     view::banner_after_save(&current, &warnings)
@@ -998,6 +1079,7 @@ pub fn run() -> i32 {
         debounce: Default::default(),
         seen: RefCell::new(None),
         inflight: RefCell::new(None),
+        awaiting_device: Cell::new(false),
         apply: RefCell::new(view::Apply::Idle),
         banner: RefCell::new((String::new(), false, false)),
         hub_error: RefCell::new(None),
