@@ -506,8 +506,9 @@ impl Shell {
 
     /// Pencere kapandı: bekleyen değişikliği gönderir ve süren kaydın bitmesini bekler. Olay
     /// döngüsü durduğu için cevap köprü iş parçacığından doğrudan alınır.
-    fn flush(&self) {
+    pub(super) fn flush(&self) {
         reset_exit_deadline(std::time::Instant::now());
+        screen_page::cancel_gif_analysis(self);
         self.apply_pending_spin();
         let pending = self
             .state
