@@ -223,8 +223,13 @@ fn valid_matrix(raw: &[u8; 64]) -> Option<[Code; MATRIX_LEN]> {
 
 /// Yedek dosyasındaki `slot` yuvasının özgün tuş girişleri (0..=5); kayıt yok ya da geçersizse
 /// `None`.
+#[cfg(test)]
 pub fn original_keys(path: &Path, slot: u8) -> Option<[Code; USER_KEYS]> {
     let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    original_keys_in(&doc, slot)
+}
+
+fn original_keys_in(doc: &serde_json::Value, slot: u8) -> Option<[Code; USER_KEYS]> {
     let raw = parse_keys_hex(doc.get("fare")?.get(keys_key(slot))?.as_str()?)?;
     let e = valid_matrix(&raw)?;
     let mut k = [[0u8; 4]; USER_KEYS];
@@ -259,10 +264,14 @@ pub fn keys_written_slots(path: &Path) -> Vec<u8> {
 /// `keys` alanı boş bir profilde yuvayı döndürülecek özgün ilk 6 giriş: yalnızca ApexPanel'in daha
 /// önce tuş yazdığı yuvalar için (kullanıcının başka araçla yaptığı değişikliklere dokunulmaz).
 pub fn original_keys_to_restore(path: &Path, slot: u8) -> Option<[Code; USER_KEYS]> {
-    keys_written_slots(path)
-        .contains(&slot)
-        .then(|| original_keys(path, slot))
-        .flatten()
+    // The marker and matrix must come from the same file version.
+    let text = std::fs::read_to_string(path).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let marked = doc.get(WRITTEN_KEY)?.as_array()?;
+    if !marked.iter().any(|n| n.as_u64() == Some(u64::from(slot))) {
+        return None;
+    }
+    original_keys_in(&doc, slot)
 }
 
 fn write_doc(path: &Path, doc: &serde_json::Value) -> Result<(), String> {
@@ -903,6 +912,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fallback_requires_a_numeric_marker_and_a_valid_matrix_in_the_same_file() {
+        let t = Tmp::new("fallback-snapshot");
+        let path = t.0.join("snapshot.json");
+        assert!(original_keys_to_restore(&path, 0).is_none());
+        std::fs::write(&path, "{").unwrap();
+        assert!(original_keys_to_restore(&path, 0).is_none());
+        let raw = hex(&flat(&default_matrix()));
+        let mut doc = serde_json::json!({"fare": {"208": raw}});
+        for marker in [serde_json::json!(["0", -1, 256, 1]), serde_json::json!(0)] {
+            doc[WRITTEN_KEY] = marker;
+            write_doc(&path, &doc).unwrap();
+            assert!(original_keys_to_restore(&path, 0).is_none());
+        }
+        doc[WRITTEN_KEY] = serde_json::json!([0]);
+        write_doc(&path, &doc).unwrap();
+        assert!(original_keys_to_restore(&path, 0).is_some());
+        doc["fare"]["208"] = serde_json::json!("invalid");
+        write_doc(&path, &doc).unwrap();
+        assert!(original_keys_to_restore(&path, 0).is_none());
     }
 
     #[test]
