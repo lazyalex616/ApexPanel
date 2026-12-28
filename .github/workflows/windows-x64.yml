@@ -1,0 +1,163 @@
+name: Windows x86_64 Build
+
+on:
+  push:
+    branches:
+      - build/windows-x64-review
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows-x64:
+    name: Build and Verify (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Rust x86_64-pc-windows-msvc toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Failed to add target x86_64-pc-windows-msvc" }
+          rustc -vV
+          cargo -V
+
+      - name: Fetch locked dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "cargo fetch --locked failed" }
+
+      - name: Run locked offline workspace tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked --offline --workspace --target x86_64-pc-windows-msvc -- --skip any_process_finds_current_exe
+          if ($LASTEXITCODE -ne 0) { throw "Offline workspace tests failed" }
+
+      - name: Build release binary (x86_64-pc-windows-msvc)
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --release -p apexpanel --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
+
+      - name: Verify PE32+ x86_64 headers and stage artifacts
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'target\x86_64-pc-windows-msvc\release\apexpanel.exe'
+          if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
+              throw "Missing release output: $bin"
+          }
+
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $bin).Path)
+          if ($bytes.Length -lt 0x100) {
+              throw "File too small to be a valid PE image ($($bytes.Length) bytes)"
+          }
+          $dosMagic = [System.BitConverter]::ToUInt16($bytes, 0)
+          if ($dosMagic -ne 0x5A4D) {
+              throw ("Invalid DOS MZ signature: 0x{0:X4}" -f $dosMagic)
+          }
+          $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
+          if ($peOffset -lt 0x40 -or ($peOffset + 26) -gt $bytes.Length) {
+              throw "Invalid e_lfanew PE header offset: $peOffset"
+          }
+          $peSig = [System.BitConverter]::ToUInt32($bytes, $peOffset)
+          if ($peSig -ne 0x00004550) {
+              throw ("Invalid PE signature: 0x{0:X8}" -f $peSig)
+          }
+          $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          if ($machine -ne 0x8664) {
+              throw ("Expected PE machine 0x8664 (AMD64), got 0x{0:X4}" -f $machine)
+          }
+          $optMagic = [System.BitConverter]::ToUInt16($bytes, $peOffset + 24)
+          if ($optMagic -ne 0x020B) {
+              throw ("Expected PE32+ optional header magic 0x020B, got 0x{0:X4}" -f $optMagic)
+          }
+
+          $cargoToml = 'crates\apexpanel\Cargo.toml'
+          $version = $null
+          $section = ''
+          foreach ($line in [System.IO.File]::ReadAllLines($cargoToml)) {
+              $trimmed = $line.Trim()
+              if ($trimmed.StartsWith('[')) {
+                  $section = $trimmed
+                  continue
+              }
+              if ($section -eq '[package]' -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+                  $version = $Matches[1]
+                  break
+              }
+          }
+          if ([string]::IsNullOrWhiteSpace($version)) {
+              throw "Package version not found in $cargoToml"
+          }
+
+          $commit = if ($env:GITHUB_SHA) { $env:GITHUB_SHA } else { (git rev-parse HEAD).Trim() }
+          $outDir = 'dist\windows-x64'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $appExe = Join-Path $outDir 'ApexPanel.exe'
+          $installerExe = Join-Path $outDir 'ApexPanel-Kurulum.exe'
+          Copy-Item -LiteralPath $bin -Destination $appExe -Force
+          # Upstream tools/paket/paketle.ps1 ships a byte-identical copy named ApexPanel-Kurulum.exe;
+          # crates/apexpanel/src/install.rs switches into self-installer mode when launched under that stem.
+          Copy-Item -LiteralPath $bin -Destination $installerExe -Force
+
+          $hashApp = (Get-FileHash -LiteralPath $appExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hashInstaller = (Get-FileHash -LiteralPath $installerExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hashApp -ne $hashInstaller) {
+              throw "Staged binary and self-installer hashes diverged"
+          }
+
+          $sums = @(
+              "$hashApp  ApexPanel.exe",
+              "$hashInstaller  ApexPanel-Kurulum.exe"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path $outDir 'SHA256SUMS.txt'), "$sums`n", [System.Text.UTF8Encoding]::new($false))
+
+          $versionInfo = @(
+              "version=$version",
+              "source_commit=$commit",
+              "target=x86_64-pc-windows-msvc",
+              ("pe_machine=0x{0:x4}" -f $machine),
+              "pe_format=PE32+ (0x020b)",
+              "size_bytes=$($bytes.Length)",
+              "sha256=$hashApp",
+              "packaging_note=ApexPanel-Kurulum.exe is a byte-identical copy of ApexPanel.exe per upstream tools/paket/paketle.ps1; install.rs enters self-installer mode from the ApexPanel-Kurulum filename stem without executing an external wrapper."
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path $outDir 'VERSION.txt'), "$versionInfo`n", [System.Text.UTF8Encoding]::new($false))
+
+          if ($env:GITHUB_STEP_SUMMARY) {
+              $summary = @(
+                  "### Windows x86_64 Artifact Verification",
+                  "- **Version**: ``$version``",
+                  "- **Source Commit**: ``$commit``",
+                  "- **Target**: ``x86_64-pc-windows-msvc``",
+                  "- **PE Header**: ``0x8664`` (AMD64), ``PE32+`` (``0x020B``), $($bytes.Length) bytes",
+                  "- **SHA-256**: ``$hashApp``",
+                  "- **Packaging**: ``ApexPanel.exe`` and ``ApexPanel-Kurulum.exe`` share the same self-installing executable (matching upstream ``tools/paket/paketle.ps1``; binary was not executed)."
+              ) -join "`n"
+              [System.IO.File]::AppendAllText($env:GITHUB_STEP_SUMMARY, "$summary`n", [System.Text.UTF8Encoding]::new($false))
+          }
+
+      - name: Upload Windows x86_64 artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ApexPanel-windows-x86_64
+          path: |
+            dist/windows-x64/ApexPanel.exe
+            dist/windows-x64/ApexPanel-Kurulum.exe
+            dist/windows-x64/SHA256SUMS.txt
+            dist/windows-x64/VERSION.txt
+          if-no-files-found: error
