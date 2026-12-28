@@ -453,8 +453,9 @@ impl Worker {
     /// Orijinal sürücü durumunu TAZE denetler; değişimde tutamaçları bırakır ya da yeniden bağlanır.
     fn check_driver(&mut self) {
         self.next_driver = Instant::now() + DRIVER_EVERY;
-        let running = guard::original_driver_running();
-        let leftover = running && guard::leftover_helper_only();
+        let state = guard::driver_state();
+        let running = state != guard::DriverState::Clear;
+        let leftover = state == guard::DriverState::LegacyOnly;
         if leftover != self.leftover {
             self.leftover = leftover;
             self.sink.send(AppEvent::DriverLeftover(leftover));
