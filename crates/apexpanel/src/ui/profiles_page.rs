@@ -6,6 +6,7 @@ use super::{filedlg, keys_page, model, AppWindow, GameRow, ProfileRow, ProfilesS
 use crate::ipc::PipeRequest;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 const DIALOG_NEW: i32 = 1;
@@ -284,7 +285,7 @@ fn sync_rows<T: Clone + PartialEq + 'static>(model: ModelRc<T>, rows: Vec<T>) {
 }
 
 /// Profilin muted alt satırı: "Varsayılan", "Sabit", "N oyun"; hiçbiri yoksa oyun uyarısı.
-fn subline(cfg: &crate::config::Config, name: &str) -> String {
+fn subline(cfg: &crate::config::Config, name: &str, n: usize) -> String {
     let mut parts: Vec<String> = Vec::new();
     if cfg.default_profile == name {
         parts.push("Varsayılan".into());
@@ -292,7 +293,6 @@ fn subline(cfg: &crate::config::Config, name: &str) -> String {
     if cfg.pinned_profile.as_deref() == Some(name) {
         parts.push("Sabit".into());
     }
-    let n = cfg.games.iter().filter(|g| g.profile == name).count();
     if n > 0 {
         parts.push(format!("{n} oyun"));
     }
@@ -302,25 +302,48 @@ fn subline(cfg: &crate::config::Config, name: &str) -> String {
     parts.join(" · ")
 }
 
+// Build both models from the same snapshot. Keep binding order in the detail pane.
+fn game_rows<'a>(
+    cfg: &'a crate::config::Config,
+    selected: Option<&str>,
+) -> (HashMap<&'a str, usize>, Vec<GameRow>) {
+    let mut counts = HashMap::new();
+    let mut games = Vec::new();
+    for game in &cfg.games {
+        *counts.entry(game.profile.as_str()).or_default() += 1;
+        if Some(game.profile.as_str()) == selected {
+            games.push(GameRow {
+                exe: game.exe.as_str().into(),
+            });
+        }
+    }
+    (counts, games)
+}
+
 /// Durumu arayüze yazar. `active_profile` farede şu an etkin olan profil (yoksa boş).
 pub fn refresh(win: &AppWindow, st: &model::EditState, active_profile: &str) {
     let g = win.global::<ProfilesState>();
     let cfg = &st.cfg;
-    let names = st.profile_names();
-    g.set_ready(!names.is_empty());
+    g.set_ready(!cfg.profiles.is_empty());
+    let sel = cfg.profiles.iter().position(|p| p.name == st.selected);
+    let (counts, games) = game_rows(cfg, sel.map(|_| st.selected.as_str()));
 
     let rows: Vec<ProfileRow> = cfg
         .profiles
         .iter()
         .map(|p| ProfileRow {
             name: p.name.as_str().into(),
-            subline: subline(cfg, &p.name).into(),
+            subline: subline(
+                cfg,
+                &p.name,
+                counts.get(p.name.as_str()).copied().unwrap_or(0),
+            )
+            .into(),
             is_active: active_profile == p.name,
         })
         .collect();
     sync_rows(g.get_profiles(), rows);
 
-    let sel = names.iter().position(|n| *n == st.selected);
     g.set_selected_index(sel.map_or(-1, |i| i as i32));
     g.set_selected_name(st.selected.as_str().into());
     g.set_selected_is_default(sel.is_some() && cfg.default_profile == st.selected);
@@ -333,15 +356,34 @@ pub fn refresh(win: &AppWindow, st: &model::EditState, active_profile: &str) {
     g.set_default_name(cfg.default_profile.as_str().into());
     g.set_default_hint(super::view::default_hint(&cfg.default_profile).into());
 
-    let games: Vec<GameRow> = cfg
-        .games
-        .iter()
-        .filter(|b| sel.is_some() && b.profile == st.selected)
-        .map(|b| GameRow {
-            exe: b.exe.as_str().into(),
-        })
-        .collect();
     sync_rows(g.get_games(), games);
 
     g.set_switch_delay(cfg.switch_delay_ms as i32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, GameBinding};
+
+    #[test]
+    fn game_counts_follow_the_current_snapshot_and_keep_display_order() {
+        let mut cfg = Config::default();
+        for (exe, profile) in [("z", "A"), ("x", "a"), ("y", "A")] {
+            cfg.games.push(GameBinding {
+                exe: exe.into(),
+                profile: profile.into(),
+            });
+        }
+        let (counts, rows) = game_rows(&cfg, Some("A"));
+        assert_eq!(counts["A"], 2);
+        assert_eq!(counts["a"], 1);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].exe.as_str(), "z");
+        assert_eq!(rows[1].exe.as_str(), "y");
+        cfg.games.pop();
+        let (counts, rows) = game_rows(&cfg, None);
+        assert_eq!(counts["A"], 1);
+        assert!(rows.is_empty());
+    }
 }
