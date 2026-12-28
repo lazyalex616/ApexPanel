@@ -375,7 +375,9 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
     let s = sh.clone();
     g.on_read_clicked(move || {
         let Some(win) = s.win.upgrade() else { return };
-        win.global::<KeysState>().set_reading(true);
+        if win.global::<KeysState>().get_reading() {
+            return;
+        }
         // Okuma sürerken seçim ya da keys değişebilir: istek anındaki profil ve değeri sakla.
         let (target, original) = {
             let st = s.state.borrow();
@@ -383,6 +385,10 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
             let original = st.cfg.profile(&target).map(|p| p.keys.clone());
             (target, original)
         };
+        if original.is_none() {
+            return;
+        }
+        win.global::<KeysState>().set_reading(true);
         s.request(PipeRequest::ReadKeys, move |sh, res| {
             if let Some(win) = sh.win.upgrade() {
                 win.global::<KeysState>().set_reading(false);

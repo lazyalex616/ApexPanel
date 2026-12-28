@@ -51,6 +51,60 @@ fn fill_from_mouse(p: &mut Profile, m: Profile) {
     p.sleep_s = m.sleep_s;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MouseSnapshot {
+    dpi_stages: Vec<u32>,
+    active_stage: u8,
+    report_rate_hz: u32,
+    debounce_ms: u8,
+    lift_cutoff: u8,
+    angle_snap: bool,
+    sleep_s: Option<u16>,
+}
+
+impl MouseSnapshot {
+    fn from_profile(p: &Profile) -> Self {
+        Self {
+            dpi_stages: p.dpi_stages.clone(),
+            active_stage: p.active_stage,
+            report_rate_hz: p.report_rate_hz,
+            debounce_ms: p.debounce_ms,
+            lift_cutoff: p.lift_cutoff,
+            angle_snap: p.angle_snap,
+            sleep_s: p.sleep_s,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadGuard {
+    Apply,
+    Missing,
+    Changed,
+}
+
+fn mouse_spin_draft_matches(pending: Option<&model::PendingSpin>, target: &str) -> bool {
+    matches!(
+        pending.map(|p| &p.target),
+        Some(
+            model::SpinTarget::MouseStage { profile, .. }
+                | model::SpinTarget::MouseSleep { profile }
+        ) if profile == target
+    )
+}
+
+fn read_guard(
+    original: Option<&MouseSnapshot>,
+    current: Option<&MouseSnapshot>,
+    has_target_spin_draft: bool,
+) -> ReadGuard {
+    match (original, current) {
+        (_, None) => ReadGuard::Missing,
+        (Some(a), Some(b)) if a == b && !has_target_spin_draft => ReadGuard::Apply,
+        _ => ReadGuard::Changed,
+    }
+}
+
 pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
     let g = win.global::<MouseState>();
     g.set_stages(ModelRc::new(VecModel::<StageRow>::default()));
@@ -171,9 +225,21 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
     let s = sh.clone();
     g.on_read_clicked(move || {
         let Some(win) = s.win.upgrade() else { return };
+        if win.global::<MouseState>().get_reading() {
+            return;
+        }
+        s.commit_pending_spin();
+        // Okuma sürerken seçim ya da fare ayarları değişebilir: istek anındaki profil ve fare alanlarını sakla.
+        let (target, original) = {
+            let st = s.state.borrow();
+            let target = st.selected.clone();
+            let original = st.cfg.profile(&target).map(MouseSnapshot::from_profile);
+            (target, original)
+        };
+        if original.is_none() {
+            return;
+        }
         win.global::<MouseState>().set_reading(true);
-        // Okuma sürerken seçim değişebilir: sonuç yalnızca okumayı başlatan profile yazılır.
-        let target = s.state.borrow().selected.clone();
         s.request(PipeRequest::ReadMouse, move |sh, res| {
             if let Some(win) = sh.win.upgrade() {
                 win.global::<MouseState>().set_reading(false);
@@ -182,7 +248,43 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
                 serde_json::from_value::<Profile>(d).map_err(|e| format!("Beklenmeyen cevap: {e}"))
             }) {
                 Ok(m) => {
-                    sh.reset_spin_inputs();
+                    let current = sh
+                        .state
+                        .borrow()
+                        .cfg
+                        .profile(&target)
+                        .map(MouseSnapshot::from_profile);
+                    let has_draft =
+                        mouse_spin_draft_matches(sh.pending_spin.borrow().as_ref(), &target);
+                    match read_guard(original.as_ref(), current.as_ref(), has_draft) {
+                        ReadGuard::Missing => {
+                            sh.info(
+                                format!(
+                                    "Okunan ayarlar uygulanmadı: \"{target}\" profili artık yok."
+                                ),
+                                true,
+                            );
+                            return;
+                        }
+                        ReadGuard::Changed => {
+                            sh.info(
+                                format!(
+                                    "Okunan ayarlar uygulanmadı: \"{target}\" profilinin ayarları bu sırada değişti."
+                                ),
+                                true,
+                            );
+                            return;
+                        }
+                        ReadGuard::Apply => {}
+                    }
+                    let on_mouse_target = sh.state.borrow().selected == target
+                        && sh
+                            .win
+                            .upgrade()
+                            .is_some_and(|w| w.global::<super::ShellState>().get_page() == 1);
+                    if on_mouse_target {
+                        sh.reset_spin_inputs();
+                    }
                     if change_named(sh, &target, |p| fill_from_mouse(p, m)) {
                         sh.info("Fare ayarları okundu.", false);
                     } else {
@@ -253,4 +355,98 @@ pub fn refresh(win: &AppWindow, names: &[String], selected: &str, p: Option<&Pro
     g.set_angle_snap(p.angle_snap);
     g.set_sleep_set(p.sleep_s.is_some());
     g.set_sleep_s(i32::from(p.sleep_s.unwrap_or(0)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_read_guard_protects_edits_and_target_drafts_while_ignoring_key_changes() {
+        let base = Profile {
+            name: "Oyun".into(),
+            dpi_stages: vec![800, 1600],
+            active_stage: 1,
+            report_rate_hz: 1000,
+            debounce_ms: 4,
+            lift_cutoff: 1,
+            angle_snap: false,
+            sleep_s: Some(300),
+            keys: vec!["01 00 F0 00".into(); 6],
+        };
+        let snap = MouseSnapshot::from_profile(&base);
+        assert_eq!(read_guard(Some(&snap), Some(&snap), false), ReadGuard::Apply);
+        assert_eq!(read_guard(Some(&snap), None, false), ReadGuard::Missing);
+        assert_eq!(read_guard(None, None, false), ReadGuard::Missing);
+        assert_eq!(read_guard(None, Some(&snap), false), ReadGuard::Changed);
+        assert_eq!(
+            read_guard(Some(&snap), Some(&snap), true),
+            ReadGuard::Changed,
+            "uncommitted SpinBox draft on target profile must block stale overwrite"
+        );
+
+        // Key-only edits do not block mouse settings readback, and fill_from_mouse preserves keys.
+        let mut keys_edited = base.clone();
+        keys_edited.keys.clear();
+        let keys_snap = MouseSnapshot::from_profile(&keys_edited);
+        assert_eq!(
+            read_guard(Some(&snap), Some(&keys_snap), false),
+            ReadGuard::Apply
+        );
+
+        // Any mouse setting edit rejects a late reply.
+        let mut dpi_edited = base.clone();
+        dpi_edited.dpi_stages[0] = 1200;
+        assert_eq!(
+            read_guard(
+                Some(&snap),
+                Some(&MouseSnapshot::from_profile(&dpi_edited)),
+                false,
+            ),
+            ReadGuard::Changed
+        );
+
+        // SpinBox draft matching only flags drafts belonging to the target profile's mouse controls.
+        let target_stage = model::PendingSpin {
+            target: model::SpinTarget::MouseStage {
+                profile: "Oyun".into(),
+                index: 0,
+            },
+            value: 1600,
+        };
+        let other_stage = model::PendingSpin {
+            target: model::SpinTarget::MouseStage {
+                profile: "Ofis".into(),
+                index: 0,
+            },
+            value: 1600,
+        };
+        let switch_delay = model::PendingSpin {
+            target: model::SpinTarget::SwitchDelay,
+            value: 500,
+        };
+        assert!(mouse_spin_draft_matches(Some(&target_stage), "Oyun"));
+        assert!(!mouse_spin_draft_matches(Some(&other_stage), "Oyun"));
+        assert!(!mouse_spin_draft_matches(Some(&switch_delay), "Oyun"));
+        assert!(!mouse_spin_draft_matches(None, "Oyun"));
+
+        let mut target = keys_edited;
+        let incoming = Profile {
+            name: "Farklı".into(),
+            dpi_stages: vec![400, 3200],
+            active_stage: 0,
+            report_rate_hz: 4000,
+            debounce_ms: 2,
+            lift_cutoff: 2,
+            angle_snap: true,
+            sleep_s: None,
+            keys: vec!["FF FF FF FF".into(); 6],
+        };
+        fill_from_mouse(&mut target, incoming);
+        assert_eq!(target.name, "Oyun");
+        assert!(target.keys.is_empty());
+        assert_eq!(target.dpi_stages, vec![400, 3200]);
+        assert_eq!(target.report_rate_hz, 4000);
+        assert_eq!(target.sleep_s, None);
+    }
 }
