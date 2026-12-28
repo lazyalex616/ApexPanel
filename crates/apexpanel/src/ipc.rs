@@ -157,6 +157,12 @@ pub struct StatusData {
     /// Alıcı/stand üzerinden bağlı; eski hub'da `None`.
     #[serde(default)]
     pub via_receiver: Option<bool>,
+    /// Son istenen profil adı (henüz donanımda doğrulanmamış olabilir).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_profile: Option<String>,
+    /// Fareye profil yazımı kuyrukta ya da uyanmayı bekliyor mu?
+    #[serde(default)]
+    pub profile_pending: bool,
 }
 
 #[cfg(test)]

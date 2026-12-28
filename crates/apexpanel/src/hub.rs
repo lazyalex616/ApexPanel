@@ -213,6 +213,10 @@ struct Hub {
     exit_deadline: Option<std::time::Instant>,
     /// Son seçilen (uygulanması istenen) profil.
     active_profile: Option<String>,
+    /// Aygıt işçisinin geri okumayla doğruladığı etkin profil.
+    applied_profile: Option<String>,
+    /// Aygıt işçisine gönderilmiş ama henüz tamamlanmamış profil yazımı var mı?
+    profile_pending: bool,
     icon: HICON,
     icon_key: (Option<u8>, bool),
     tray_ok: bool,
@@ -336,19 +340,29 @@ impl Hub {
         self.apply_profile(name);
     }
 
-    /// Profili işçiye iletir ve etkin profil yapar (yuva hesabı dahil).
+    /// Profili işçiye iletir ve istenen profili günceller; donanım onayı `ProfileApplied` ile gelir.
     fn apply_profile(&mut self, name: String) {
         // Varsayılan profil cihazın 0. yuvasında, öteki hepsi 1. yuvada durur.
         let slot = u8::from(name != self.cfg.default_profile);
         let usable = self.cfg.profile(&name).filter(|p| !p.dpi_stages.is_empty());
+        let mut queued = false;
         if let (Some(tx), Some(p)) = (&self.device_tx, usable) {
             let cmd = DeviceCmd::ApplyProfile {
                 profile: p.clone(),
                 slot,
             };
-            if tx.send(cmd).is_err() {
+            if tx.send(cmd).is_ok() {
+                queued = true;
+            } else {
                 self.device_tx = None;
             }
+        }
+        if self.applied_profile.as_deref() != Some(name.as_str()) {
+            self.applied_profile = None;
+        }
+        self.profile_pending = queued;
+        if queued {
+            self.last_error = None;
         }
         self.active_profile = Some(name);
         self.refresh_tray();
@@ -434,6 +448,7 @@ impl Hub {
             AppEvent::Device(st) => {
                 if !st.connected {
                     self.battery = None;
+                    self.applied_profile = None;
                 }
                 if let Some(&dpi) = st
                     .dpi_stages
@@ -454,7 +469,7 @@ impl Hub {
                 self.battery = pct;
                 self.screen.note_battery(pct);
                 if let (Some(p), true) = (pct, self.cfg.battery.notify) {
-                    if self.alerter.update(p).is_some() {
+                    if self.alerter.update(p).is_some() && !self.hwnd.is_null() {
                         tray::notify(
                             self.hwnd,
                             "Fare pili azaldı",
@@ -472,34 +487,45 @@ impl Hub {
                 });
                 if let Some((dpi, n)) = dpi {
                     self.screen.note_dpi(dpi, std::time::Instant::now());
-                    osd::show(&format!("{dpi} DPI"), Some((i, n as u8)), &self.cfg.osd);
+                    if !self.hwnd.is_null() {
+                        osd::show(&format!("{dpi} DPI"), Some((i, n as u8)), &self.cfg.osd);
+                    }
                 }
             }
             AppEvent::ProfileApplied(name) => {
-                let line = self.cfg.profile(&name).and_then(|p| {
-                    p.dpi_stages
-                        .get(p.active_stage as usize)
-                        .map(|&v| (v, p.active_stage, p.dpi_stages.len() as u8))
-                });
-                match line {
-                    Some((dpi, active, n)) => osd::show(
-                        &format!("{name}\n{dpi} DPI"),
-                        Some((active, n)),
-                        &self.cfg.osd,
-                    ),
-                    None => osd::show(&name, None, &self.cfg.osd),
+                if !self.hwnd.is_null() {
+                    let line = self.cfg.profile(&name).and_then(|p| {
+                        p.dpi_stages
+                            .get(p.active_stage as usize)
+                            .map(|&v| (v, p.active_stage, p.dpi_stages.len() as u8))
+                    });
+                    match line {
+                        Some((dpi, active, n)) => osd::show(
+                            &format!("{name}\n{dpi} DPI"),
+                            Some((active, n)),
+                            &self.cfg.osd,
+                        ),
+                        None => osd::show(&name, None, &self.cfg.osd),
+                    }
                 }
+                if self.profile_label() == name {
+                    self.profile_pending = false;
+                }
+                self.applied_profile = Some(name.clone());
                 self.active_profile = Some(name);
                 self.refresh_tray();
             }
             AppEvent::DriverConflict(c) => {
                 self.driver_conflict = c;
+                if c {
+                    self.applied_profile = None;
+                }
                 self.refresh_tray();
             }
             AppEvent::DriverLeftover(l) => {
                 self.driver_leftover = l;
                 self.refresh_tray();
-                if l {
+                if l && !self.hwnd.is_null() {
                     tray::notify(
                         self.hwnd,
                         "ApexPanel",
@@ -514,12 +540,20 @@ impl Hub {
             }
             AppEvent::FirstProfile(mut p) => {
                 if self.cfg.profile(&self.cfg.default_profile).is_none() {
-                    p.name = self.cfg.default_profile.clone();
+                    let def = self.cfg.default_profile.clone();
+                    p.name = def.clone();
                     self.cfg.profiles.insert(0, p);
+                    self.applied_profile = Some(def);
+                    self.profile_pending = false;
                     self.save_config();
                 }
             }
-            AppEvent::Error(msg) => tray::notify(self.hwnd, "ApexPanel", &msg),
+            AppEvent::Error(msg) => {
+                self.profile_pending = false;
+                if !self.hwnd.is_null() {
+                    tray::notify(self.hwnd, "ApexPanel", &msg);
+                }
+            }
             AppEvent::Screen(ev) => match ev {
                 ScreenEvent::Progress(p) => self.screen.progress(p),
                 ScreenEvent::Done { result, preview } => self.screen.finish(result, preview),
@@ -531,11 +565,18 @@ impl Hub {
 
     fn status_data(&self) -> StatusData {
         let d = self.device.clone().unwrap_or_default();
+        let connected = d.connected && !self.driver_conflict;
         StatusData {
-            connected: d.connected && !self.driver_conflict,
+            connected,
             mouse_awake: d.mouse_awake,
             battery: self.battery,
-            active_profile: self.profile_label(),
+            active_profile: if connected {
+                self.applied_profile.clone().unwrap_or_default()
+            } else {
+                String::new()
+            },
+            requested_profile: Some(self.profile_label()),
+            profile_pending: self.profile_pending,
             pinned: self.cfg.pinned_profile.clone(),
             driver_conflict: self.driver_conflict,
             driver_leftover: self.driver_conflict && self.driver_leftover,
@@ -563,9 +604,24 @@ impl Hub {
                     .is_some_and(|p| p.dpi_stages.is_empty())
                 {
                     PipeResponse::err(format!("Profil '{name}' uygulanamaz: DPI listesi boş"))
+                } else if self.device_tx.is_none() {
+                    PipeResponse::err("Aygıt işçisi çalışmıyor")
+                } else if self.driver_conflict {
+                    PipeResponse::err("Orijinal AJAZZ sürücüsü açık; yazma durduruldu")
+                } else if self
+                    .device
+                    .as_ref()
+                    .is_some_and(|d| d.connected && !d.screen)
+                    && !self.cfg.wired_write
+                {
+                    PipeResponse::err(device::mouse::WIRED_WRITE_MSG)
                 } else {
                     self.apply_profile(name);
-                    PipeResponse::ok_empty()
+                    if self.profile_pending {
+                        PipeResponse::ok(serde_json::json!({ "device_pending": true }))
+                    } else {
+                        PipeResponse::err("Aygıt işçisi çalışmıyor")
+                    }
                 }
             }
             PipeRequest::Pin { name } => match name {
@@ -662,13 +718,20 @@ impl Hub {
                 }
             }
             PipeRequest::ReadMouse | PipeRequest::ReadKeys | PipeRequest::RestoreBackup => {
+                let is_restore = matches!(req, PipeRequest::RestoreBackup);
                 let cmd = match req {
                     PipeRequest::ReadMouse => DeviceCmd::ReadSettings(reply.clone()),
                     PipeRequest::ReadKeys => DeviceCmd::ReadKeys(reply.clone()),
                     _ => DeviceCmd::RestoreBackup(reply.clone()),
                 };
                 match &self.device_tx {
-                    Some(tx) if tx.send(cmd).is_ok() => return,
+                    Some(tx) if tx.send(cmd).is_ok() => {
+                        if is_restore {
+                            self.applied_profile = None;
+                            self.profile_pending = false;
+                        }
+                        return;
+                    }
                     _ => {
                         self.device_tx = None;
                         PipeResponse::err("Aygıt işçisi çalışmıyor")
@@ -711,10 +774,15 @@ impl Hub {
         self.alerter = BatteryAlerter::new(&new.battery.thresholds);
         self.cfg = new;
         self.config_broken = false;
+        self.applied_profile = None;
         self.active_profile = None;
         self.evaluate_foreground();
         self.refresh_tray();
-        PipeResponse::ok(serde_json::json!({ "config": &self.cfg, "warnings": warnings }))
+        PipeResponse::ok(serde_json::json!({
+            "config": &self.cfg,
+            "warnings": warnings,
+            "device_pending": self.profile_pending,
+        }))
     }
 
     /// Ayar penceresini (`--ui`, ayrı süreç) açar; zaten çalışıyorsa ikincisini başlatmaz.
@@ -1098,6 +1166,8 @@ pub fn run(
         driver_leftover: false,
         exit_deadline: None,
         active_profile: None,
+        applied_profile: None,
+        profile_pending: false,
         icon: battery_icon(None, false),
         icon_key: (None, false),
         tray_ok: false,
@@ -1363,5 +1433,147 @@ mod tests {
             kill_error_text(KillError::Failed),
             "Süreç kapatılamadı. Görev Yöneticisi'nden iot_driver sürecini sonlandırın."
         );
+    }
+
+    #[test]
+    fn unconfirmed_device_writes_never_report_applied_and_retries_resurface_errors() {
+        use crate::config::Profile;
+
+        let dir =
+            std::env::temp_dir().join(format!("apexpanel-hub-confirm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        let mut cfg = Config::default();
+        cfg.osd.enabled = false;
+        for name in ["Varsayılan", "Oyun"] {
+            cfg.profiles.push(Profile {
+                name: name.into(),
+                ..Profile::default()
+            });
+        }
+        cfg.save(&cfg_path).unwrap();
+
+        let (_ev_tx, ev_rx) = mpsc::channel();
+        let (dev_tx, dev_rx) = mpsc::channel();
+        let mut hub = Hub {
+            hwnd: null_mut(),
+            alerter: BatteryAlerter::new(&cfg.battery.thresholds),
+            screen: ScreenCtl::new(dir.join("screen"), Now::read()),
+            clock: ClockCtl::default(),
+            cfg,
+            cfg_path: cfg_path.clone(),
+            exe: PathBuf::new(),
+            config_broken: false,
+            rx: ev_rx,
+            device_tx: Some(dev_tx),
+            device: Some(DeviceStatus {
+                connected: true,
+                mouse_awake: false,
+                dpi_stages: vec![800, 1600],
+                active_stage: 0,
+                screen: true,
+            }),
+            battery: Some(80),
+            driver_conflict: false,
+            driver_leftover: false,
+            exit_deadline: None,
+            active_profile: None,
+            applied_profile: None,
+            profile_pending: false,
+            icon: null_mut(),
+            icon_key: (None, false),
+            tray_ok: false,
+            tray_retries: 0,
+            pending_notice: None,
+            last_error: None,
+            settings_child: None,
+        };
+
+        let call = |hub: &mut Hub, req: PipeRequest| {
+            let (tx, rx) = mpsc::channel();
+            hub.on_pipe(req, tx);
+            rx.recv().unwrap()
+        };
+
+        // Queueing ApplyProfile while mouse is asleep leaves active_profile empty and pending=true.
+        let r = call(
+            &mut hub,
+            PipeRequest::ApplyProfile {
+                name: "Oyun".into(),
+            },
+        );
+        assert!(r.ok);
+        assert_eq!(r.data.unwrap()["device_pending"], true);
+        assert!(matches!(
+            dev_rx.try_recv(),
+            Ok(DeviceCmd::ApplyProfile { profile, slot: 1 }) if profile.name == "Oyun"
+        ));
+        let st = hub.status_data();
+        assert_eq!(st.active_profile, "");
+        assert_eq!(st.requested_profile.as_deref(), Some("Oyun"));
+        assert!(st.profile_pending);
+
+        // Only after hardware readback confirmation does active_profile show "Oyun".
+        hub.on_event(AppEvent::Device(DeviceStatus {
+            connected: true,
+            mouse_awake: true,
+            dpi_stages: vec![800, 1600],
+            active_stage: 0,
+            screen: true,
+        }));
+        hub.on_event(AppEvent::ProfileApplied("Oyun".into()));
+        let st = hub.status_data();
+        assert_eq!(st.active_profile, "Oyun");
+        assert!(!st.profile_pending);
+
+        // SetConfig invalidates applied_profile until the worker confirms the updated profile.
+        let mut next_cfg = hub.cfg.clone();
+        next_cfg.profiles[0].debounce_ms = 8;
+        let set_resp = call(
+            &mut hub,
+            PipeRequest::SetConfig {
+                config: Box::new(next_cfg),
+            },
+        );
+        assert!(set_resp.ok);
+        assert_eq!(set_resp.data.unwrap()["device_pending"], true);
+        assert_eq!(hub.status_data().active_profile, "");
+        assert!(hub.status_data().profile_pending);
+
+        // Worker failure clears profile_pending and records last_error; retry clears stale error first.
+        hub.on_event(AppEvent::Error("Profil uygulanamadı: doğrulama hatası".into()));
+        assert!(!hub.status_data().profile_pending);
+        assert!(hub.status_data().last_error.is_some());
+        let retry_resp = call(
+            &mut hub,
+            PipeRequest::ApplyProfile {
+                name: "Varsayılan".into(),
+            },
+        );
+        assert!(retry_resp.ok);
+        assert!(
+            hub.status_data().last_error.is_none(),
+            "new dispatch must clear previous error so a repeat failure triggers a fresh banner"
+        );
+
+        // Wired read-only connection refuses ApplyProfile immediately instead of reporting success.
+        hub.on_event(AppEvent::Device(DeviceStatus {
+            connected: true,
+            mouse_awake: true,
+            dpi_stages: vec![800],
+            active_stage: 0,
+            screen: false,
+        }));
+        let wired_refused = call(
+            &mut hub,
+            PipeRequest::ApplyProfile {
+                name: "Oyun".into(),
+            },
+        );
+        assert!(!wired_refused.ok);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

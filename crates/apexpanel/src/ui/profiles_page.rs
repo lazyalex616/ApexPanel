@@ -229,12 +229,23 @@ pub(super) fn apply_profile(sh: &Rc<Shell>, name: String) {
     if unsaved_blocks(sh) || name.is_empty() {
         return;
     }
-    let label = name.clone();
+    sh.set_apply(super::view::Apply::Pending);
     sh.request(
         PipeRequest::ApplyProfile { name },
         move |sh, res| match Shell::ok_data(res) {
-            Ok(_) => sh.info(format!("\"{label}\" profili uygulandı."), false),
-            Err(e) => sh.info(format!("Profil uygulanamadı: {e}"), true),
+            Ok(d) => {
+                sh.info("", false);
+                let pending = d.get("device_pending").and_then(|v| v.as_bool());
+                sh.finish_or_await_device(pending);
+                if pending == Some(true) {
+                    sh.poll_status_now();
+                }
+            }
+            Err(e) => {
+                sh.awaiting_device.set(false);
+                sh.set_apply(super::view::Apply::Failed);
+                sh.info(format!("Profil uygulanamadı: {e}"), true);
+            }
         },
     );
 }

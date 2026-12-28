@@ -371,6 +371,7 @@ impl Worker {
     fn handle(&mut self, cmd: DeviceCmd) {
         match cmd {
             DeviceCmd::ApplyProfile { profile, slot } => {
+                self.last_error = None;
                 self.gate.set_pending(profile, slot);
                 self.try_pending();
             }
