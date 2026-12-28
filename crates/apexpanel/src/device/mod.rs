@@ -189,6 +189,7 @@ pub fn run_pending(
     let mut hooks = keys::KeyHooks::new(
         &mut record_keys,
         path.as_deref()
+            .filter(|_| profile.keys.is_empty())
             .and_then(|p| backup::original_keys_to_restore(p, slot)),
     );
     match mouse::apply_observed(l, &profile, slot, &mut record, &mut hooks) {
