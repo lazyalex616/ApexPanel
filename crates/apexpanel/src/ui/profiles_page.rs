@@ -250,8 +250,9 @@ pub(super) fn send_pin(sh: &Rc<Shell>, name: Option<String>) {
     sh.request(
         PipeRequest::Pin { name },
         move |sh, res| match Shell::ok_data(res) {
-            Ok(_) => {
-                sh.state.borrow_mut().apply_pin(sent.clone());
+            Ok(d) => {
+                let rev = d.get("config_revision").and_then(|v| v.as_u64());
+                sh.accept_pin(sent.clone(), rev);
                 sh.refresh_all();
                 match sent {
                     Some(n) => sh.info(format!("\"{n}\" profili sabitlendi."), false),
