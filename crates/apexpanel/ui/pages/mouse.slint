@@ -6,9 +6,13 @@ import { Card, EmptyProfilesNote, LoadingNote, PageBody, PageHeader, ProfilePick
 
 export struct StageRow {
     dpi: int,
+    dpi-y: int,
     // Parçalı kaydırıcı konumu (0..=1000).
     pos: int,
     slot-enabled: bool,
+    color-r: int,
+    color-g: int,
+    color-b: int,
 }
 
 // "Fare" sayfasının durumu. Rust (`ui/mouse_page.rs`) doldurur; kullanıcı değişiklikleri
@@ -22,6 +26,8 @@ export global MouseState {
     in property <int> active-stage: 0;
     in property <bool> can-add-stage: true;
     in property <bool> can-remove-stage: true;
+    in-out property <bool> xy-dpi: false;
+    in-out property <int> color-stage: -1;
     in-out property <int> rate-index: 3;
     in-out property <int> debounce: 4;
     in-out property <float> debounce-f: 4;
@@ -30,14 +36,22 @@ export global MouseState {
     in-out property <int> sleep-s: 0;
     // Toggle iki yönlü bağlı; açma/kapama geri çağrılarıyla Rust gerçek durumu yazar.
     in-out property <bool> sleep-set: false;
+    in-out property <bool> sens-set: false;
+    in-out property <int> sens-x: 100;
+    in-out property <int> sens-y: 100;
     in property <bool> reading: false;
 
     callback profile-selected(int);
     callback stage-changed(int, int);
     callback stage-draft(int, string);
+    callback stage-y-changed(int, int);
+    callback stage-y-draft(int, string);
     callback stage-slid(int, int);
     callback stage-activated(int);
     callback stage-enabled(int);
+    callback stage-slot-toggled(int, bool);
+    callback stage-color-picked(int, int, int, int);
+    callback xy-dpi-toggled(bool);
     callback stage-added();
     callback stage-removed(int);
     callback rate-selected(int);
@@ -47,133 +61,270 @@ export global MouseState {
     callback sleep-changed(int);
     callback sleep-draft(string);
     callback sleep-cleared();
+    callback sens-toggled(bool);
+    callback sens-x-changed(int);
+    callback sens-x-draft(string);
+    callback sens-y-changed(int);
+    callback sens-y-draft(string);
     callback read-clicked();
 }
 
-// DPI düzey satırı (dar: 44 px, geniş: 52+ px, çok geniş: 60+ px): radyo · ad · kaydırıcı · sayı · sil.
+component StageSwatches inherits HorizontalLayout {
+    callback picked(int, int, int);
+    spacing: 6px;
+    alignment: start;
+    for c in [
+        { name: @tr("Red"), r: 255, g: 0, b: 0 },
+        { name: @tr("Green"), r: 0, g: 255, b: 0 },
+        { name: @tr("Blue"), r: 0, g: 0, b: 255 },
+        { name: @tr("Cyan"), r: 0, g: 255, b: 255 },
+        { name: @tr("Yellow"), r: 255, g: 255, b: 0 },
+        { name: @tr("Magenta"), r: 255, g: 0, b: 255 },
+        { name: @tr("Orange"), r: 255, g: 140, b: 0 },
+        { name: @tr("White"), r: 255, g: 255, b: 255 },
+    ]: Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Theme.muted;
+        background: rgb(c.r, c.g, c.b);
+        forward-focus: sw-fs;
+        accessible-role: button;
+        accessible-label: c.name;
+        accessible-action-default => { root.picked(c.r, c.g, c.b); }
+
+        TouchArea {
+            mouse-cursor: MouseCursor.pointer;
+            clicked => { root.picked(c.r, c.g, c.b); }
+        }
+        sw-fs := FocusScope {
+            x: 0;
+            width: 0px;
+            key-pressed(event) => {
+                if (event.text == Key.Space || event.text == Key.Return) {
+                    root.picked(c.r, c.g, c.b);
+                    return accept;
+                }
+                reject
+            }
+        }
+        if sw-fs.has-focus: FocusRing { border-radius: 4px; }
+    }
+}
+
+// DPI düzey satırı (dar: 44 px, geniş: 52+ px, çok geniş: 60+ px): radyo · renk · ad · kaydırıcı · X/Y sayı · anahtar.
 component StageItem inherits Rectangle {
     in property <int> index;
     in-out property <int> dpi;
+    in-out property <int> dpi-y;
     in property <int> pos;
     in property <bool> slot-enabled: true;
+    in property <bool> xy-dpi: false;
+    in property <int> color-r: 255;
+    in property <int> color-g: 0;
+    in property <int> color-b: 0;
+    in property <bool> palette-open: false;
     in property <bool> active;
     in property <bool> enabled: true;
     in property <bool> can-remove: true;
     in property <int> tier: 0;
     callback activated();
-    callback slot-enable();
+    callback slot-toggled(bool);
+    callback toggle-palette();
+    callback color-picked(int, int, int);
     callback slid(int);
     callback dpi-edited(int);
     callback dpi-draft(string);
-    callback removed();
+    callback dpi-y-edited(int);
+    callback dpi-y-draft(string);
 
     // Rust `pos`'u güncelleyince (sayı kutusu, profil geçişi, yuvarlama) kaydırıcıyı eşitle.
     changed pos => { sl.value = root.pos; }
 
-    min-height: root.tier >= 2 ? 60px : root.tier == 1 ? 52px : 44px;
+    min-height: (root.tier >= 2 ? 60px : root.tier == 1 ? 52px : 44px) + (root.palette-open ? 28px : 0px);
     border-radius: Theme.radius;
     background: root.active && root.slot-enabled ? Theme.selected : transparent;
 
-    HorizontalLayout {
-        padding-left: root.tier >= 2 ? 12px : 8px;
-        padding-right: root.tier >= 2 ? 12px : 8px;
-        spacing: root.tier >= 2 ? 14px : 12px;
+    VerticalLayout {
+        padding-top: 2px;
+        padding-bottom: root.palette-open ? 6px : 2px;
+        spacing: 4px;
 
-        VerticalLayout {
-            horizontal-stretch: 0;
-            alignment: center;
-            RadioDot {
-                label: @tr("Stage {}", root.index + 1);
-                checked: root.active && root.slot-enabled;
-                enabled: root.enabled && root.slot-enabled;
-                tier: root.tier;
-                clicked => { root.activated(); }
-            }
-        }
+        HorizontalLayout {
+            padding-left: root.tier >= 2 ? 12px : 8px;
+            padding-right: root.tier >= 2 ? 12px : 8px;
+            spacing: root.tier >= 2 ? 10px : 8px;
 
-        Rectangle {
-            width: root.tier >= 2 ? 84px : root.tier == 1 ? 74px : 64px;
-            horizontal-stretch: 0;
-            Text {
-                width: 100%;
-                height: 100%;
-                text: @tr("Stage {}", root.index + 1);
-                color: root.enabled && root.slot-enabled ? Theme.fg : Theme.muted;
-                font-size: Theme.text-for(root.tier);
-                font-weight: root.active && root.slot-enabled ? 600 : 400;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            TouchArea {
-                enabled: root.enabled && root.slot-enabled;
-                mouse-cursor: root.enabled && root.slot-enabled ? MouseCursor.pointer : MouseCursor.default;
-                clicked => { root.activated(); }
-            }
-        }
-
-        Rectangle {
-            horizontal-stretch: 1;
-            sl := Slider {
-                y: (parent.height - self.height) / 2;
-                width: 100%;
-                visible: root.slot-enabled;
-                label: @tr("Stage {} DPI", root.index + 1);
-                minimum: 0;
-                maximum: 1000;
-                step: 1;
-                enabled: root.enabled && root.slot-enabled;
-                tier: root.tier;
-                value: root.pos;
-                released(v) => {
-                    root.slid(Math.round(v));
-                    self.value = root.pos;
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                RadioDot {
+                    label: @tr("Stage {}", root.index + 1);
+                    checked: root.active && root.slot-enabled;
+                    enabled: root.enabled && root.slot-enabled;
+                    tier: root.tier;
+                    clicked => { root.activated(); }
                 }
             }
-            if !root.slot-enabled: Text {
-                width: 100%;
-                height: 100%;
-                text: @tr("Disabled");
-                color: Theme.muted;
-                font-size: Theme.hint-for(root.tier);
-                vertical-alignment: center;
-            }
-        }
 
-        if root.slot-enabled: VerticalLayout {
-            horizontal-stretch: 0;
-            alignment: center;
-            SpinBox {
-                width: root.tier >= 2 ? 96px : root.tier == 1 ? 86px : 76px;
+            VerticalLayout {
                 horizontal-stretch: 0;
-                steppers: false;
-                tier: root.tier;
-                label: @tr("Stage {} DPI", root.index + 1);
-                minimum: 50;
-                maximum: 42000;
-                step-size: 50;
-                enabled: root.enabled;
-                value <=> root.dpi;
-                edited(v) => { root.dpi-edited(v); }
-                draft-changed(text) => { root.dpi-draft(text); }
+                alignment: center;
+                Rectangle {
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: Theme.muted;
+                    opacity: root.slot-enabled ? 1.0 : 0.35;
+                    background: rgb(root.color-r, root.color-g, root.color-b);
+                    forward-focus: col-fs;
+                    accessible-role: button;
+                    accessible-enabled: root.enabled && root.slot-enabled;
+                    accessible-label: @tr("Stage {} color", root.index + 1);
+                    accessible-action-default => {
+                        if (root.enabled && root.slot-enabled) { root.toggle-palette(); }
+                    }
+                    TouchArea {
+                        enabled: root.enabled && root.slot-enabled;
+                        mouse-cursor: root.enabled && root.slot-enabled ? MouseCursor.pointer : MouseCursor.default;
+                        clicked => { root.toggle-palette(); }
+                    }
+                    col-fs := FocusScope {
+                        x: 0;
+                        width: 0px;
+                        enabled: root.enabled && root.slot-enabled;
+                        key-pressed(event) => {
+                            if (event.text == Key.Space || event.text == Key.Return) {
+                                root.toggle-palette();
+                                return accept;
+                            }
+                            reject
+                        }
+                    }
+                    if col-fs.has-focus && root.enabled && root.slot-enabled: FocusRing { border-radius: 4px; }
+                }
+            }
+
+            Rectangle {
+                width: root.tier >= 2 ? 72px : root.tier == 1 ? 64px : 56px;
+                horizontal-stretch: 0;
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: @tr("Stage {}", root.index + 1);
+                    color: root.enabled && root.slot-enabled ? Theme.fg : Theme.muted;
+                    font-size: Theme.text-for(root.tier);
+                    font-weight: root.active && root.slot-enabled ? 600 : 400;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                TouchArea {
+                    enabled: root.enabled && root.slot-enabled;
+                    mouse-cursor: root.enabled && root.slot-enabled ? MouseCursor.pointer : MouseCursor.default;
+                    clicked => { root.activated(); }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                sl := Slider {
+                    y: (parent.height - self.height) / 2;
+                    width: 100%;
+                    visible: root.slot-enabled;
+                    label: @tr("Stage {} DPI", root.index + 1);
+                    minimum: 0;
+                    maximum: 1000;
+                    step: 1;
+                    enabled: root.enabled && root.slot-enabled;
+                    tier: root.tier;
+                    value: root.pos;
+                    released(v) => {
+                        root.slid(Math.round(v));
+                        self.value = root.pos;
+                    }
+                }
+                if !root.slot-enabled: Text {
+                    width: 100%;
+                    height: 100%;
+                    text: @tr("Disabled");
+                    color: Theme.muted;
+                    font-size: Theme.hint-for(root.tier);
+                    vertical-alignment: center;
+                }
+            }
+
+            if root.slot-enabled: HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 6px;
+                if root.xy-dpi: Text {
+                    text: "X";
+                    color: Theme.muted;
+                    font-size: Theme.hint-for(root.tier);
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    SpinBox {
+                        width: root.xy-dpi
+                            ? (root.tier >= 2 ? 78px : root.tier == 1 ? 72px : 66px)
+                            : (root.tier >= 2 ? 96px : root.tier == 1 ? 86px : 76px);
+                        horizontal-stretch: 0;
+                        steppers: false;
+                        tier: root.tier;
+                        label: root.xy-dpi ? @tr("Stage {} X DPI", root.index + 1) : @tr("Stage {} DPI", root.index + 1);
+                        minimum: 50;
+                        maximum: 42000;
+                        step-size: 50;
+                        enabled: root.enabled;
+                        value <=> root.dpi;
+                        edited(v) => { root.dpi-edited(v); }
+                        draft-changed(text) => { root.dpi-draft(text); }
+                    }
+                }
+                if root.xy-dpi: Text {
+                    text: "Y";
+                    color: Theme.muted;
+                    font-size: Theme.hint-for(root.tier);
+                    vertical-alignment: center;
+                }
+                if root.xy-dpi: VerticalLayout {
+                    alignment: center;
+                    SpinBox {
+                        width: root.tier >= 2 ? 78px : root.tier == 1 ? 72px : 66px;
+                        horizontal-stretch: 0;
+                        steppers: false;
+                        tier: root.tier;
+                        label: @tr("Stage {} Y DPI", root.index + 1);
+                        minimum: 50;
+                        maximum: 42000;
+                        step-size: 50;
+                        enabled: root.enabled;
+                        value <=> root.dpi-y;
+                        edited(v) => { root.dpi-y-edited(v); }
+                        draft-changed(text) => { root.dpi-y-draft(text); }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                Toggle {
+                    label: @tr("Stage {} toggle", root.index + 1);
+                    checked: root.slot-enabled;
+                    enabled: root.enabled && (!root.slot-enabled || root.can-remove);
+                    tier: root.tier;
+                    toggled => { root.slot-toggled(!root.slot-enabled); }
+                }
             }
         }
 
-        VerticalLayout {
-            horizontal-stretch: 0;
-            alignment: center;
-            if root.slot-enabled: IconButton {
-                icon: "\u{e74d}";
-                label: @tr("Stage {}: remove", root.index + 1);
-                enabled: root.enabled && root.can-remove;
-                tier: root.tier;
-                clicked => { root.removed(); }
-            }
-            if !root.slot-enabled: IconButton {
-                icon: "\u{e710}";
-                label: @tr("Stage {}: enable", root.index + 1);
-                enabled: root.enabled;
-                tier: root.tier;
-                clicked => { root.slot-enable(); }
+        if root.palette-open && root.slot-enabled: HorizontalLayout {
+            padding-left: root.tier >= 2 ? 40px : 32px;
+            StageSwatches {
+                picked(r, g, b) => { root.color-picked(r, g, b); }
             }
         }
     }
@@ -244,10 +395,10 @@ export component MousePage inherits Rectangle {
         body.viewport-height - 32px - header.preferred-height - body.gap
             - self.strip-h - self.load-h - body.gap - read-btn.preferred-height
     );
-    property <length> dpi-cap-h: body.card-title-h + 21px
+    property <length> dpi-cap-h: body.card-title-h + 56px
         + MouseState.stages.length * body.row-cap
         + (MouseState.can-add-stage ? (body.wider ? 56px : 52px) : 0px);
-    property <length> resp-cap-h: body.card-title-h + 5 * body.row-cap;
+    property <length> resp-cap-h: body.card-title-h + 6 * body.row-cap;
     property <length> dpi-target-h: body.wide
         ? Math.floor(min(self.avail-h, self.dpi-cap-h) / 1px) * 1px : 0px;
     property <length> resp-target-h: body.wide
@@ -302,6 +453,37 @@ export component MousePage inherits Rectangle {
                     background: Theme.line;
                 }
 
+                HorizontalLayout {
+                    padding-top: 8px;
+                    padding-bottom: 4px;
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    spacing: 8px;
+                    Text {
+                        text: @tr("Independent X/Y DPI");
+                        color: MouseState.ready ? Theme.fg : Theme.muted;
+                        font-size: Theme.hint-for(body.tier);
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Toggle {
+                            label: @tr("Independent X/Y DPI");
+                            checked <=> MouseState.xy-dpi;
+                            enabled: MouseState.ready;
+                            tier: body.tier;
+                            toggled => { MouseState.xy-dpi-toggled(self.checked); }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    vertical-stretch: 0;
+                    background: Theme.line;
+                }
+
                 VerticalLayout {
                     vertical-stretch: 1;
                     padding-top: body.wide ? 10px : 8px;
@@ -313,18 +495,32 @@ export component MousePage inherits Rectangle {
                         vertical-stretch: body.wide ? 1 : 0;
                         index: i;
                         dpi <=> row.dpi;
+                        dpi-y <=> row.dpi-y;
                         pos: row.pos;
                         slot-enabled: row.slot-enabled;
+                        xy-dpi: MouseState.xy-dpi;
+                        color-r: row.color-r;
+                        color-g: row.color-g;
+                        color-b: row.color-b;
+                        palette-open: MouseState.color-stage == i;
                         active: MouseState.active-stage == i;
                         enabled: MouseState.ready;
                         can-remove: MouseState.can-remove-stage;
                         tier: body.tier;
                         activated => { MouseState.stage-activated(i); }
-                        slot-enable => { MouseState.stage-enabled(i); }
+                        slot-toggled(on) => { MouseState.stage-slot-toggled(i, on); }
+                        toggle-palette => {
+                            MouseState.color-stage = MouseState.color-stage == i ? -1 : i;
+                        }
+                        color-picked(r, g, b) => {
+                            MouseState.color-stage = -1;
+                            MouseState.stage-color-picked(i, r, g, b);
+                        }
                         slid(p) => { MouseState.stage-slid(i, p); }
                         dpi-edited(v) => { MouseState.stage-changed(i, v); }
                         dpi-draft(t) => { MouseState.stage-draft(i, t); }
-                        removed => { MouseState.stage-removed(i); }
+                        dpi-y-edited(v) => { MouseState.stage-y-changed(i, v); }
+                        dpi-y-draft(t) => { MouseState.stage-y-draft(i, t); }
                     }
 
                     if MouseState.can-add-stage: VerticalLayout {
@@ -485,6 +681,76 @@ export component MousePage inherits Rectangle {
                                     MouseState.sleep-cleared();
                                 }
                             }
+                        }
+                    }
+                }
+
+                SettingRow {
+                    vertical-stretch: body.wide ? 1 : 0;
+                    label: @tr("Sensor X/Y sensitivity");
+                    help: MouseState.sens-set
+                        ? @tr("Sensor scale 1–200 (100 = 1:1, separate from DPI stages).")
+                        : @tr("Uses the mouse's own value (separate from DPI stages).");
+                    enabled: MouseState.ready;
+                    tier: body.tier;
+
+                    if MouseState.sens-set: HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "X";
+                            color: Theme.muted;
+                            font-size: Theme.hint-for(body.tier);
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            SpinBox {
+                                width: body.wider ? 76px : 68px;
+                                horizontal-stretch: 0;
+                                steppers: false;
+                                tier: body.tier;
+                                label: @tr("Sensor X sensitivity");
+                                minimum: 1;
+                                maximum: 200;
+                                step-size: 1;
+                                enabled: MouseState.ready;
+                                value <=> MouseState.sens-x;
+                                edited(v) => { MouseState.sens-x-changed(v); }
+                                draft-changed(t) => { MouseState.sens-x-draft(t); }
+                            }
+                        }
+                        Text {
+                            text: "Y";
+                            color: Theme.muted;
+                            font-size: Theme.hint-for(body.tier);
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            SpinBox {
+                                width: body.wider ? 76px : 68px;
+                                horizontal-stretch: 0;
+                                steppers: false;
+                                tier: body.tier;
+                                label: @tr("Sensor Y sensitivity");
+                                minimum: 1;
+                                maximum: 200;
+                                step-size: 1;
+                                enabled: MouseState.ready;
+                                value <=> MouseState.sens-y;
+                                edited(v) => { MouseState.sens-y-changed(v); }
+                                draft-changed(t) => { MouseState.sens-y-draft(t); }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Toggle {
+                            label: @tr("Sensor X/Y sensitivity");
+                            checked <=> MouseState.sens-set;
+                            enabled: MouseState.ready;
+                            tier: body.tier;
+                            toggled => { MouseState.sens-toggled(self.checked); }
                         }
                     }
                 }

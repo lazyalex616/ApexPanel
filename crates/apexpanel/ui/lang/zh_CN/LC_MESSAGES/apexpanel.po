@@ -857,3 +857,39 @@ msgstr "下一步"
 
 msgid "Back"
 msgstr "上一步"
+
+msgid "Independent X/Y DPI"
+msgstr "独立 X/Y 轴 DPI"
+
+msgid "Stage {} color"
+msgstr "档位 {} 颜色"
+
+msgid "Stage {} X DPI"
+msgstr "档位 {} X 轴 DPI"
+
+msgid "Stage {} Y DPI"
+msgstr "档位 {} Y 轴 DPI"
+
+msgid "Stage {} toggle"
+msgstr "档位 {} 开关"
+
+msgid "Cyan"
+msgstr "青色"
+
+msgid "Magenta"
+msgstr "品红"
+
+msgid "Sensor X/Y sensitivity"
+msgstr "传感器 X/Y 灵敏度"
+
+msgid "Sensor scale 1–200 (100 = 1:1, separate from DPI stages)."
+msgstr "传感器底层倍率 1–200（100 为 1:1，独立于上方 DPI 档位）。"
+
+msgid "Uses the mouse's own value (separate from DPI stages)."
+msgstr "保留鼠标内部原值（独立于上方 DPI 档位）。"
+
+msgid "Sensor X sensitivity"
+msgstr "传感器 X 轴灵敏度"
+
+msgid "Sensor Y sensitivity"
+msgstr "传感器 Y 轴灵敏度"

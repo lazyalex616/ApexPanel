@@ -857,3 +857,39 @@ msgstr "İleri"
 
 msgid "Back"
 msgstr "Geri"
+
+msgid "Independent X/Y DPI"
+msgstr "Bağımsız X/Y DPI"
+
+msgid "Stage {} color"
+msgstr "Kademe {} rengi"
+
+msgid "Stage {} X DPI"
+msgstr "Kademe {} X DPI"
+
+msgid "Stage {} Y DPI"
+msgstr "Kademe {} Y DPI"
+
+msgid "Stage {} toggle"
+msgstr "Kademe {} anahtarı"
+
+msgid "Cyan"
+msgstr "Camgöbeği"
+
+msgid "Magenta"
+msgstr "Macenta"
+
+msgid "Sensor X/Y sensitivity"
+msgstr "Sensör X/Y hassasiyeti"
+
+msgid "Sensor scale 1–200 (100 = 1:1, separate from DPI stages)."
+msgstr "Sensör ölçeği 1–200 (100 = 1:1, DPI kademelerinden bağımsız)."
+
+msgid "Uses the mouse's own value (separate from DPI stages)."
+msgstr "Farenin kendi değerini kullanır (DPI kademelerinden bağımsız)."
+
+msgid "Sensor X sensitivity"
+msgstr "Sensör X hassasiyeti"
+
+msgid "Sensor Y sensitivity"
+msgstr "Sensör Y hassasiyeti"

@@ -1120,14 +1120,8 @@ mod tests {
     fn profile(name: &str, rate: u32) -> Profile {
         Profile {
             name: name.into(),
-            dpi_stages: vec![800, 1600, 3200],
-            active_stage: 0,
             report_rate_hz: rate,
-            debounce_ms: 4,
-            lift_cutoff: 1,
-            angle_snap: false,
-            sleep_s: None,
-            keys: Vec::new(),
+            ..Profile::default()
         }
     }
 

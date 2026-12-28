@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 /// Aygıtın desteklediği tarama hızları (Hz).
 const REPORT_RATES: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 pub const MAX_STAGES: usize = MAX_DPI_STAGES;
+pub const SENSITIVITY_MIN: u8 = 1;
+pub const SENSITIVITY_MAX: u8 = 200;
 
 fn default_autostart_silent() -> bool {
     true
@@ -126,6 +128,12 @@ pub struct OsdCfg {
 pub struct Profile {
     pub name: String,
     pub dpi_stages: Vec<u32>,
+    /// İsteğe bağlı bağımsız Y ekseni DPI değerleri (`212` `[24..40]`); boşsa X ile ortaktır / donanım Y korunur.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dpi_stages_y: Vec<u32>,
+    /// İsteğe bağlı fiziksel yuva RGB renkleri (`212` `[40..64]`); boşsa donanım renklerine dokunulmaz.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stage_colors: Vec<[u8; 3]>,
     pub active_stage: u8,
     pub report_rate_hz: u32,
     pub debounce_ms: u8,
@@ -134,6 +142,12 @@ pub struct Profile {
     /// 2.4G uyku süresi (saniye, 0 = uyumaz); `None` = farenin değerine dokunma.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sleep_s: Option<u16>,
+    /// Sensör X hassasiyeti (`211` `[50]`, `1..=200`, `100` = 1:1); `None` = farenin değerine dokunma.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_sensitivity: Option<u8>,
+    /// Sensör Y hassasiyeti (`211` `[51]`, `1..=200`, `100` = 1:1); `None` = farenin değerine dokunma.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y_sensitivity: Option<u8>,
     /// Tuş atamaları (fare girişleri 0..=5): boş = tuşlara dokunma; doluysa tam 6 eleman, her biri
     /// `"01 00 F0 00"` biçiminde hex. Doğrulama `sanitize`da.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -191,12 +205,16 @@ impl Default for Profile {
         Self {
             name: "Varsayılan".into(),
             dpi_stages: vec![800, 1600, 3200],
+            dpi_stages_y: Vec::new(),
+            stage_colors: Vec::new(),
             active_stage: 0,
             report_rate_hz: 1000,
             debounce_ms: 4,
             lift_cutoff: 1,
             angle_snap: false,
             sleep_s: None,
+            x_sensitivity: None,
+            y_sensitivity: None,
             keys: Vec::new(),
         }
     }
@@ -256,6 +274,29 @@ impl Profile {
     /// Profilde en az bir etkin (sıfır olmayan) fiziksel DPI yuvası var mı?
     pub fn has_usable_dpi(&self) -> bool {
         enabled_stage_count(&self.dpi_stages) > 0
+    }
+
+    /// Bağımsız Y DPI açıksa her fiziksel yuva için etkin Y DPI listesini döndürür (`0` = X'i izler).
+    pub fn effective_stages_y(&self) -> Option<Vec<u32>> {
+        if self.dpi_stages_y.is_empty() {
+            return None;
+        }
+        Some(
+            self.dpi_stages
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| {
+                    if x == 0 {
+                        0
+                    } else {
+                        match self.dpi_stages_y.get(i).copied().unwrap_or(0) {
+                            0 => x,
+                            y => apex_proto::round_dpi(y),
+                        }
+                    }
+                })
+                .collect(),
+        )
     }
 }
 
@@ -382,6 +423,37 @@ impl Config {
                     "Profil '{name}': en fazla {MAX_STAGES} DPI kademesi kullanılır"
                 ));
             }
+            if !p.dpi_stages_y.is_empty() {
+                let mut fixed_y = Vec::with_capacity(p.dpi_stages.len());
+                for (i, &x) in p.dpi_stages.iter().enumerate() {
+                    if x == 0 {
+                        fixed_y.push(0);
+                    } else {
+                        let raw = p.dpi_stages_y.get(i).copied().unwrap_or(0);
+                        fixed_y.push(if raw == 0 { 0 } else { apex_proto::round_dpi(raw) });
+                    }
+                }
+                if fixed_y != p.dpi_stages_y {
+                    w.push(format!(
+                        "Profil '{name}': Y ekseni DPI değerleri X yuvalarıyla hizalanıp 50-42000 aralığına düzeltildi"
+                    ));
+                    p.dpi_stages_y = fixed_y;
+                }
+            }
+            if !p.stage_colors.is_empty() {
+                let before_cols = p.stage_colors.clone();
+                p.stage_colors.truncate(p.dpi_stages.len());
+                while p.stage_colors.len() < p.dpi_stages.len() {
+                    let idx = p.stage_colors.len();
+                    p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[idx]);
+                }
+                if p.stage_colors != before_cols {
+                    w.push(format!(
+                        "Profil '{name}': DPI kademe renkleri kademe sayısıyla ({}) hizalandı",
+                        p.dpi_stages.len()
+                    ));
+                }
+            }
             if !p.has_usable_dpi() {
                 w.push(format!(
                     "Profil '{name}': DPI listesi boş, profil uygulanmayacak"
@@ -421,6 +493,17 @@ impl Config {
                     "Profil '{name}': uyku süresi {s} sn değeri {SLEEP_MAX_S} sn yapıldı"
                 ));
                 p.sleep_s = Some(SLEEP_MAX_S);
+            }
+            for (axis, field) in [("X", &mut p.x_sensitivity), ("Y", &mut p.y_sensitivity)] {
+                if let Some(v) = *field {
+                    let clamped = v.clamp(SENSITIVITY_MIN, SENSITIVITY_MAX);
+                    if clamped != v {
+                        w.push(format!(
+                            "Profil '{name}': {axis} hassasiyeti {v} değeri {clamped} yapıldı ({SENSITIVITY_MIN}-{SENSITIVITY_MAX})"
+                        ));
+                        *field = Some(clamped);
+                    }
+                }
             }
         }
 

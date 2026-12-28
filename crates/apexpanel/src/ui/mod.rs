@@ -1680,8 +1680,12 @@ mod tests {
         win.global::<ShellState>().set_page(1);
         let stages = Rc::new(VecModel::from(vec![StageRow {
             dpi: 800,
+            dpi_y: 800,
             pos: view::dpi_to_slider(800),
             slot_enabled: true,
+            color_r: 255,
+            color_g: 0,
+            color_b: 0,
         }]));
         let mg = win.global::<MouseState>();
         mg.set_ready(true);
@@ -1697,8 +1701,12 @@ mod tests {
                 i as usize,
                 StageRow {
                     dpi: rounded as i32,
+                    dpi_y: rounded as i32,
                     pos: view::dpi_to_slider(rounded),
                     slot_enabled: true,
+                    color_r: 255,
+                    color_g: 0,
+                    color_b: 0,
                 },
             );
         });
@@ -1708,7 +1716,7 @@ mod tests {
 
         // DPI SpinBox'a odaklanana kadar Tab ile ilerle (draft callback tetiklenince kutudayız).
         let mut found_spin = false;
-        for _ in 0..20 {
+        for _ in 0..24 {
             press_key(&win, slint::platform::Key::Tab.into());
             drafts.borrow_mut().clear();
             press_key(&win, slint::platform::Key::Backspace.into());

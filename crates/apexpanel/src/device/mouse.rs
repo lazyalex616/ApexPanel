@@ -292,12 +292,12 @@ impl Want {
             debounce_ms: Some(p.debounce_ms),
             lift_cutoff: Some(p.lift_cutoff.min(LIFT_MAX)),
             angle_snap: Some(p.angle_snap),
-            x_sensitivity: None,
-            y_sensitivity: None,
+            x_sensitivity: p.x_sensitivity,
+            y_sensitivity: p.y_sensitivity,
             sleep_s: p.sleep_s,
             stages: Some(p.dpi_stages.clone()),
-            stages_y: None,
-            colors: None,
+            stages_y: p.effective_stages_y(),
+            colors: (!p.stage_colors.is_empty()).then(|| p.stage_colors.clone()),
             active_stage: Some(p.active_stage),
         }
     }
@@ -429,15 +429,34 @@ pub fn read_212(l: &dyn MouseLink, slot: u8) -> Result<([u8; 64], DpiStages), Mo
 pub fn read_profile(l: &dyn MouseLink) -> Result<(Profile, [u8; 64], [u8; 64]), MouseError> {
     let (r211, o) = read_211(l)?;
     let (r212, d) = read_212(l, o.profile)?;
+    let dpi_stages_y = if d.stages_y != d.stages {
+        d.stages
+            .iter()
+            .zip(&d.stages_y)
+            .map(|(&x, &y)| if x != 0 && y != x { y } else { 0 })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let cur_cols = &d.colors[..d.stages.len()];
+    let stage_colors = if cur_cols != &apex_proto::DEFAULT_STAGE_COLORS[..d.stages.len()] {
+        cur_cols.to_vec()
+    } else {
+        Vec::new()
+    };
     let p = Profile {
         name: "Varsayılan".into(),
         dpi_stages: d.stages,
+        dpi_stages_y,
+        stage_colors,
         active_stage: d.active,
         report_rate_hz: o.report_rate_hz,
         debounce_ms: o.debounce_ms,
         lift_cutoff: o.lift_cutoff,
         angle_snap: o.angle_snap,
         sleep_s: Some(o.sleep.rf_s),
+        x_sensitivity: Some(o.x_sensitivity),
+        y_sensitivity: Some(o.y_sensitivity),
         keys: Vec::new(),
     };
     Ok((p, r211, r212))
@@ -971,14 +990,7 @@ mod tests {
     fn profile() -> Profile {
         Profile {
             name: "Oyun".into(),
-            dpi_stages: vec![800, 1600, 3200],
-            active_stage: 0,
-            report_rate_hz: 1000,
-            debounce_ms: 4,
-            lift_cutoff: 1,
-            angle_snap: false,
-            sleep_s: None,
-            keys: Vec::new(),
+            ..Profile::default()
         }
     }
 
@@ -1276,11 +1288,7 @@ mod tests {
             dpi_stages: vec![1200, 2400],
             active_stage: 0,
             report_rate_hz: 500,
-            debounce_ms: 4,
-            lift_cutoff: 1,
-            angle_snap: false,
-            sleep_s: None,
-            keys: Vec::new(),
+            ..profile()
         };
         assert_eq!(
             apply0(&m, &want1, 1),
@@ -1530,5 +1538,56 @@ mod tests {
         assert!(apply_want(&m, 0, &Want::from_profile(&p), Duration::ZERO, &mut |_, _| Ok(())).is_err());
         p.dpi_stages = vec![0; 8];
         assert!(apply_want(&m, 0, &Want::from_profile(&p), Duration::ZERO, &mut |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn xy_sensitivity_stage_y_and_colors_roundtrip_and_none_preserves_hardware() {
+        let m = FakeMouse::new();
+        {
+            let mut s = m.0.borrow_mut();
+            s.o0[0][50] = 115;
+            s.o0[0][51] = 85;
+            let mut pkt = Packet(s.o0[0]);
+            apply_checksum(&mut pkt, ChecksumPos::Bit7, ChecksumAlgo::InvertedSum);
+            s.o0[0] = pkt.0;
+        }
+        // Default profile has x/y sensitivity = None: writing rate leaves bytes 50..=51 untouched.
+        let mut p_none = profile();
+        p_none.report_rate_hz = 2000;
+        assert_eq!(apply0(&m, &p_none, 0), Ok(ApplyOutcome::Written { packets: 1 }));
+        let (read_back, _, _) = read_profile(&m).unwrap();
+        assert_eq!(read_back.x_sensitivity, Some(115));
+        assert_eq!(read_back.y_sensitivity, Some(85));
+
+        // Explicit X/Y sensitivity (1..=200), independent Y DPI, and custom stage colors write & verify.
+        let mut p_custom = read_back;
+        p_custom.x_sensitivity = Some(135);
+        p_custom.y_sensitivity = Some(90);
+        p_custom.dpi_stages = vec![0, 800, 1600, 0];
+        p_custom.dpi_stages_y = vec![0, 0, 2000, 0];
+        p_custom.stage_colors = vec![[10, 20, 30], [40, 50, 60], [70, 80, 90], [1, 2, 3]];
+        p_custom.active_stage = 2;
+        assert_eq!(apply0(&m, &p_custom, 0), Ok(ApplyOutcome::Written { packets: 2 }));
+        let (verified, _, _) = read_profile(&m).unwrap();
+        assert_eq!(verified.x_sensitivity, Some(135));
+        assert_eq!(verified.y_sensitivity, Some(90));
+        assert_eq!(verified.dpi_stages, vec![0, 800, 1600, 0]);
+        assert_eq!(verified.dpi_stages_y, vec![0, 0, 2000, 0]);
+        assert_eq!(
+            verified.stage_colors,
+            vec![[10, 20, 30], [40, 50, 60], [70, 80, 90], [1, 2, 3]]
+        );
+        // Re-applying identical profile sends zero packets.
+        m.0.borrow_mut().log.clear();
+        assert_eq!(apply0(&m, &verified, 0), Ok(ApplyOutcome::Unchanged));
+        assert!(m.sets().is_empty());
+
+        // Out-of-range sensitivity (0 or 201) fails validation before any I/O.
+        let mut bad = verified;
+        bad.x_sensitivity = Some(0);
+        assert!(apply0(&m, &bad, 0).is_err());
+        bad.x_sensitivity = Some(201);
+        assert!(apply0(&m, &bad, 0).is_err());
+        assert!(m.sets().is_empty());
     }
 }

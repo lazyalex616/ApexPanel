@@ -11,6 +11,10 @@ const NEW_STAGE_STEP: u32 = 400;
 pub const MAX_THRESHOLDS: usize = 4;
 pub(super) const OSD_DURATION_RANGE: (u32, u32) = (500, 5000);
 pub(super) const WIDGET_SIZE_RANGE: (i32, i32) = (8, 96);
+pub(super) const SENSITIVITY_RANGE: (i32, i32) = (
+    crate::config::SENSITIVITY_MIN as i32,
+    crate::config::SENSITIVITY_MAX as i32,
+);
 
 /// Pencerenin düzenlediği durum. Sayfalar `cfg` üzerinde değişiklik yapar ve `dirty` işaretler;
 /// Kayıt cevabı `apply_auto_saved` ya da `apply_saved` ile işlenir, "Geri al" `revert` çağırır.
@@ -827,13 +831,30 @@ fn rehome_active_stage(stages: &[u32], preferred_from: usize) -> u8 {
 /// Yeni kademe ekler: seyrek 8 yuvalı tabloda ilk uygun `0` boşluğunu açar; bitişik kısa listede
 /// sona ekler (en fazla 8 etkin kademe).
 pub fn add_stage(p: &mut Profile) -> Result<(), String> {
+    let max_err = || match crate::i18n::locale() {
+        crate::i18n::Locale::En => format!("At most {MAX_STAGES} DPI stages are allowed"),
+        crate::i18n::Locale::ZhCn => format!("最多只能启用 {MAX_STAGES} 个 DPI 档位"),
+        crate::i18n::Locale::Tr => format!("En fazla {MAX_STAGES} DPI kademesi olabilir"),
+    };
     if enabled_stage_count(&p.dpi_stages) >= MAX_STAGES {
-        return Err(format!("En fazla {MAX_STAGES} DPI kademesi olabilir"));
+        return Err(max_err());
     }
     let last_enabled_val = p.dpi_stages.iter().rev().copied().find(|&v| v != 0).unwrap_or(800);
     let next_val = round_dpi(last_enabled_val + NEW_STAGE_STEP);
     if p.dpi_stages.len() < MAX_STAGES {
+        let idx = p.dpi_stages.len();
         p.dpi_stages.push(next_val);
+        if !p.dpi_stages_y.is_empty() {
+            p.dpi_stages_y.resize(idx, 0);
+            p.dpi_stages_y.push(0);
+        }
+        if !p.stage_colors.is_empty() {
+            while p.stage_colors.len() < idx {
+                let ci = p.stage_colors.len();
+                p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[ci]);
+            }
+            p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[idx]);
+        }
         return Ok(());
     }
     let after_last = p
@@ -850,39 +871,102 @@ pub fn add_stage(p: &mut Profile) -> Result<(), String> {
         });
     let slot = after_last
         .or_else(|| p.dpi_stages.iter().position(|&v| v == 0))
-        .ok_or_else(|| format!("En fazla {MAX_STAGES} DPI kademesi olabilir"))?;
+        .ok_or_else(max_err)?;
     p.dpi_stages[slot] = next_val;
+    if let Some(y) = p.dpi_stages_y.get_mut(slot) {
+        *y = 0;
+    }
     Ok(())
 }
 
 /// Kapalı (`0`) bir fiziksel yuvayı yeniden etkinleştirir.
 pub fn enable_stage(p: &mut Profile, i: usize) {
+    if i >= MAX_STAGES {
+        return;
+    }
     let fill = next_stage_dpi(&p.dpi_stages);
+    if i >= p.dpi_stages.len() {
+        let old_len = p.dpi_stages.len();
+        p.dpi_stages.resize(i + 1, 0);
+        if !p.dpi_stages_y.is_empty() {
+            p.dpi_stages_y.resize(i + 1, 0);
+        }
+        if !p.stage_colors.is_empty() {
+            for ci in old_len..=i {
+                p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[ci]);
+            }
+        }
+    }
     if let Some(slot) = p.dpi_stages.get_mut(i) {
         if *slot == 0 {
             *slot = fill;
+            if let Some(y) = p.dpi_stages_y.get_mut(i) {
+                *y = 0;
+            }
         }
     }
+}
+
+/// Fiziksel `i` yuvasını sırasını kaydırmadan açar ya da `0` yaparak kapatır; son açık yuvanın
+/// kapatılmasını reddeder ve etkin yuva kapatılırsa en yakın açık yuvaya taşır.
+pub fn toggle_stage_slot(p: &mut Profile, i: usize, enabled: bool) -> Result<(), String> {
+    if i >= MAX_STAGES {
+        return Err(
+            crate::i18n::pick("No such stage", "不存在该档位", "Böyle bir kademe yok").into(),
+        );
+    }
+    if enabled {
+        enable_stage(p, i);
+        return Ok(());
+    }
+    if i >= p.dpi_stages.len() || p.dpi_stages[i] == 0 {
+        return Ok(());
+    }
+    if enabled_stage_count(&p.dpi_stages) <= 1 {
+        return Err(crate::i18n::pick(
+            "At least one DPI stage must remain enabled",
+            "至少需保留一个启用的 DPI 档位",
+            "En az bir DPI kademesi kalmalı",
+        )
+        .into());
+    }
+    p.dpi_stages[i] = 0;
+    if let Some(y) = p.dpi_stages_y.get_mut(i) {
+        *y = 0;
+    }
+    let active = usize::from(p.active_stage);
+    if active >= p.dpi_stages.len() || p.dpi_stages[active] == 0 {
+        p.active_stage = rehome_active_stage(&p.dpi_stages, i);
+    }
+    Ok(())
 }
 
 /// `i`. kademeyi siler ya da seyrek fiziksel yuva tablosunda `0` yaparak kapatır (en az 1 etkin
 /// kademe kalır); öteki fiziksel yuvaların sırası kaymaz, etkin kademe açık bir yuvada kalır.
 pub fn remove_stage(p: &mut Profile, i: usize) -> Result<(), String> {
     if i >= p.dpi_stages.len() || p.dpi_stages[i] == 0 {
-        return Err("Böyle bir kademe yok".into());
+        return Err(
+            crate::i18n::pick("No such stage", "不存在该档位", "Böyle bir kademe yok").into(),
+        );
     }
     if enabled_stage_count(&p.dpi_stages) <= 1 {
-        return Err("En az bir DPI kademesi kalmalı".into());
+        return Err(crate::i18n::pick(
+            "At least one DPI stage must remain enabled",
+            "至少需保留一个启用的 DPI 档位",
+            "En az bir DPI kademesi kalmalı",
+        )
+        .into());
     }
     if p.dpi_stages.contains(&0) {
-        p.dpi_stages[i] = 0;
-        let active = usize::from(p.active_stage);
-        if active >= p.dpi_stages.len() || p.dpi_stages[active] == 0 {
-            p.active_stage = rehome_active_stage(&p.dpi_stages, i);
-        }
-        return Ok(());
+        return toggle_stage_slot(p, i, false);
     }
     p.dpi_stages.remove(i);
+    if i < p.dpi_stages_y.len() {
+        p.dpi_stages_y.remove(i);
+    }
+    if i < p.stage_colors.len() {
+        p.stage_colors.remove(i);
+    }
     let active = usize::from(p.active_stage);
     let fixed = if i < active { active - 1 } else { active };
     p.active_stage = fixed.min(p.dpi_stages.len() - 1) as u8;
@@ -896,6 +980,45 @@ pub fn set_stage(p: &mut Profile, i: usize, dpi: u32) {
     }
 }
 
+/// Bağımsız X/Y DPI kipini açar ya da kapatır (`0` = X değerini izler).
+pub fn set_xy_dpi(p: &mut Profile, enabled: bool) {
+    if enabled {
+        if p.dpi_stages_y.len() != p.dpi_stages.len() {
+            p.dpi_stages_y = vec![0; p.dpi_stages.len()];
+        }
+    } else {
+        p.dpi_stages_y.clear();
+    }
+}
+
+/// `i`. fiziksel yuvanın Y ekseni DPI değerini ayarlar (`X` ile aynıysa `0` olarak bağlı tutar).
+pub fn set_stage_y(p: &mut Profile, i: usize, dpi_y: u32) {
+    let Some(&x) = p.dpi_stages.get(i) else {
+        return;
+    };
+    if x == 0 {
+        return;
+    }
+    if p.dpi_stages_y.len() != p.dpi_stages.len() {
+        p.dpi_stages_y.resize(p.dpi_stages.len(), 0);
+    }
+    let rounded = round_dpi(dpi_y);
+    p.dpi_stages_y[i] = if rounded == x { 0 } else { rounded };
+}
+
+/// `i`. fiziksel yuvanın RGB rengini ayarlar.
+pub fn set_stage_color(p: &mut Profile, i: usize, rgb: [u8; 3]) {
+    if i >= p.dpi_stages.len() {
+        return;
+    }
+    if p.stage_colors.len() < p.dpi_stages.len() {
+        for ci in p.stage_colors.len()..p.dpi_stages.len() {
+            p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[ci]);
+        }
+    }
+    p.stage_colors[i] = rgb;
+}
+
 /// Sayı kutusuna (`SpinBox`) yazılan ham metni doğrular: yalnızca `[min, max]` aralığındaki
 /// geçerli tam sayılar kabul edilir; yarım kalan ya da sınır dışı girişler `None` döner.
 pub fn parse_spin_input(text: &str, min: i32, max: i32) -> Option<i32> {
@@ -907,7 +1030,10 @@ pub fn parse_spin_input(text: &str, min: i32, max: i32) -> Option<i32> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpinTarget {
     MouseStage { profile: String, index: usize },
+    MouseStageY { profile: String, index: usize },
     MouseSleep { profile: String },
+    MouseSensX { profile: String },
+    MouseSensY { profile: String },
     SwitchDelay,
     OsdDuration,
     ScreenWidgetSize,
@@ -935,6 +1061,20 @@ impl PendingSpin {
                 }
                 st.edit_profile(profile, |p| *p = next).is_some()
             }
+            SpinTarget::MouseStageY { profile, index } => {
+                let Some(cur) = st.cfg.profile(profile) else {
+                    return false;
+                };
+                if cur.dpi_stages_y.is_empty() {
+                    return false;
+                }
+                let mut next = cur.clone();
+                set_stage_y(&mut next, *index, self.value.max(0) as u32);
+                if next == *cur {
+                    return false;
+                }
+                st.edit_profile(profile, |p| *p = next).is_some()
+            }
             SpinTarget::MouseSleep { profile } => {
                 let Some(cur) = st.cfg.profile(profile) else {
                     return false;
@@ -947,6 +1087,32 @@ impl PendingSpin {
                     return false;
                 }
                 st.edit_profile(profile, |p| p.sleep_s = val).is_some()
+            }
+            SpinTarget::MouseSensX { profile } => {
+                let Some(cur) = st.cfg.profile(profile) else {
+                    return false;
+                };
+                if cur.x_sensitivity.is_none() && cur.y_sensitivity.is_none() {
+                    return false;
+                }
+                let val = Some(self.value.clamp(SENSITIVITY_RANGE.0, SENSITIVITY_RANGE.1) as u8);
+                if cur.x_sensitivity == val {
+                    return false;
+                }
+                st.edit_profile(profile, |p| p.x_sensitivity = val).is_some()
+            }
+            SpinTarget::MouseSensY { profile } => {
+                let Some(cur) = st.cfg.profile(profile) else {
+                    return false;
+                };
+                if cur.x_sensitivity.is_none() && cur.y_sensitivity.is_none() {
+                    return false;
+                }
+                let val = Some(self.value.clamp(SENSITIVITY_RANGE.0, SENSITIVITY_RANGE.1) as u8);
+                if cur.y_sensitivity == val {
+                    return false;
+                }
+                st.edit_profile(profile, |p| p.y_sensitivity = val).is_some()
             }
             SpinTarget::SwitchDelay => {
                 let before = st.cfg.switch_delay_ms;
@@ -1683,5 +1849,63 @@ mod tests {
         st.chip_clicked(WidgetKind::Dpi, String::new());
         assert!(p_widget.apply(&mut st));
         assert_eq!(st.widget().unwrap().1.size, 32);
+    }
+
+    #[test]
+    fn slot_toggle_xy_dpi_colors_and_sensor_sensitivity_drafts() {
+        let mut p = prof(&[800, 1600, 3200], 1);
+        set_xy_dpi(&mut p, true);
+        set_stage_y(&mut p, 1, 2000);
+        set_stage_color(&mut p, 2, [12, 34, 56]);
+        assert_eq!(p.effective_stages_y(), Some(vec![800, 2000, 3200]));
+
+        // Toggling off active slot 1 keeps physical indices [800, 0, 3200] and rehomes active_stage to 2.
+        toggle_stage_slot(&mut p, 1, false).unwrap();
+        assert_eq!(p.dpi_stages, vec![800, 0, 3200]);
+        assert_eq!(p.active_stage, 2);
+        assert_eq!(p.stage_colors[2], [12, 34, 56]);
+
+        // Toggling off slot 0 leaves only slot 2 enabled; disabling slot 2 (the last enabled slot) is refused.
+        toggle_stage_slot(&mut p, 0, false).unwrap();
+        assert!(toggle_stage_slot(&mut p, 2, false).is_err());
+        assert_eq!(p.dpi_stages, vec![0, 0, 3200]);
+
+        // Re-enabling slot 1 restores a valid DPI value without touching slot 2.
+        toggle_stage_slot(&mut p, 1, true).unwrap();
+        assert!(p.dpi_stages[1] >= 50);
+        assert_eq!(p.dpi_stages[2], 3200);
+
+        // Sensor X/Y sensitivity SpinBox drafts apply only when sensitivity override is active.
+        let mut st = EditState::new(Config {
+            profiles: vec![Profile {
+                name: "A".into(),
+                x_sensitivity: Some(100),
+                y_sensitivity: Some(100),
+                dpi_stages_y: vec![0, 0, 0],
+                ..Profile::default()
+            }],
+            ..Config::default()
+        });
+        assert!(PendingSpin {
+            target: SpinTarget::MouseSensX { profile: "A".into() },
+            value: 145,
+        }
+        .apply(&mut st));
+        assert!(PendingSpin {
+            target: SpinTarget::MouseSensY { profile: "A".into() },
+            value: 75,
+        }
+        .apply(&mut st));
+        assert!(PendingSpin {
+            target: SpinTarget::MouseStageY {
+                profile: "A".into(),
+                index: 0,
+            },
+            value: 1250,
+        }
+        .apply(&mut st));
+        assert_eq!(st.cfg.profiles[0].x_sensitivity, Some(145));
+        assert_eq!(st.cfg.profiles[0].y_sensitivity, Some(75));
+        assert_eq!(st.cfg.profiles[0].dpi_stages_y[0], 1250);
     }
 }

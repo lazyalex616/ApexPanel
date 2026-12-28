@@ -43,35 +43,47 @@ pub(super) fn change_named(sh: &Shell, name: &str, f: impl FnOnce(&mut Profile))
 /// `read_mouse` cevabını (profil JSON'u) seçili profile işler; ad ve tuş atamalarına dokunmaz.
 fn fill_from_mouse(p: &mut Profile, m: Profile) {
     p.dpi_stages = m.dpi_stages;
+    p.dpi_stages_y = m.dpi_stages_y;
+    p.stage_colors = m.stage_colors;
     p.active_stage = m.active_stage;
     p.report_rate_hz = m.report_rate_hz;
     p.debounce_ms = m.debounce_ms;
     p.lift_cutoff = m.lift_cutoff;
     p.angle_snap = m.angle_snap;
     p.sleep_s = m.sleep_s;
+    p.x_sensitivity = m.x_sensitivity;
+    p.y_sensitivity = m.y_sensitivity;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MouseSnapshot {
     dpi_stages: Vec<u32>,
+    dpi_stages_y: Vec<u32>,
+    stage_colors: Vec<[u8; 3]>,
     active_stage: u8,
     report_rate_hz: u32,
     debounce_ms: u8,
     lift_cutoff: u8,
     angle_snap: bool,
     sleep_s: Option<u16>,
+    x_sensitivity: Option<u8>,
+    y_sensitivity: Option<u8>,
 }
 
 impl MouseSnapshot {
     fn from_profile(p: &Profile) -> Self {
         Self {
             dpi_stages: p.dpi_stages.clone(),
+            dpi_stages_y: p.dpi_stages_y.clone(),
+            stage_colors: p.stage_colors.clone(),
             active_stage: p.active_stage,
             report_rate_hz: p.report_rate_hz,
             debounce_ms: p.debounce_ms,
             lift_cutoff: p.lift_cutoff,
             angle_snap: p.angle_snap,
             sleep_s: p.sleep_s,
+            x_sensitivity: p.x_sensitivity,
+            y_sensitivity: p.y_sensitivity,
         }
     }
 }
@@ -88,7 +100,10 @@ fn mouse_spin_draft_matches(pending: Option<&model::PendingSpin>, target: &str) 
         pending.map(|p| &p.target),
         Some(
             model::SpinTarget::MouseStage { profile, .. }
+                | model::SpinTarget::MouseStageY { profile, .. }
                 | model::SpinTarget::MouseSleep { profile }
+                | model::SpinTarget::MouseSensX { profile }
+                | model::SpinTarget::MouseSensY { profile }
         ) if profile == target
     )
 }
@@ -227,6 +242,103 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
         let profile = s.state.borrow().selected.clone();
         s.clear_spin_if(&model::SpinTarget::MouseSleep { profile });
         change(&s, |p| p.sleep_s = None);
+    });
+    let s = sh.clone();
+    g.on_xy_dpi_toggled(move |on| {
+        s.commit_pending_spin();
+        change(&s, |p| model::set_xy_dpi(p, on));
+    });
+    let s = sh.clone();
+    g.on_stage_y_changed(move |i, v| {
+        let idx = i.max(0) as usize;
+        let profile = s.state.borrow().selected.clone();
+        s.clear_spin_if(&model::SpinTarget::MouseStageY {
+            profile,
+            index: idx,
+        });
+        change(&s, |p| model::set_stage_y(p, idx, v.max(0) as u32));
+    });
+    let s = sh.clone();
+    g.on_stage_y_draft(move |i, text| {
+        let profile = s.state.borrow().selected.clone();
+        s.set_spin_draft(
+            model::SpinTarget::MouseStageY {
+                profile,
+                index: i.max(0) as usize,
+            },
+            text.as_str(),
+            model::DPI_MIN as i32,
+            model::DPI_MAX as i32,
+        );
+    });
+    let s = sh.clone();
+    g.on_stage_slot_toggled(move |i, on| {
+        s.commit_pending_spin();
+        let idx = i.max(0) as usize;
+        let mut err = None;
+        change(&s, |p| err = model::toggle_stage_slot(p, idx, on).err());
+        if let Some(e) = err {
+            s.info(e, true);
+        }
+    });
+    let s = sh.clone();
+    g.on_stage_color_picked(move |i, r, g, b| {
+        let idx = i.max(0) as usize;
+        let rgb = [r, g, b].map(|c| c.clamp(0, 255) as u8);
+        change(&s, |p| model::set_stage_color(p, idx, rgb));
+    });
+    let s = sh.clone();
+    g.on_sens_toggled(move |on| {
+        s.commit_pending_spin();
+        change(&s, |p| {
+            if on {
+                let x = p.x_sensitivity.unwrap_or(100).clamp(1, 200);
+                let y = p.y_sensitivity.unwrap_or(100).clamp(1, 200);
+                p.x_sensitivity = Some(x);
+                p.y_sensitivity = Some(y);
+            } else {
+                p.x_sensitivity = None;
+                p.y_sensitivity = None;
+            }
+        });
+    });
+    let s = sh.clone();
+    g.on_sens_x_changed(move |v| {
+        let profile = s.state.borrow().selected.clone();
+        s.clear_spin_if(&model::SpinTarget::MouseSensX { profile });
+        let (lo, hi) = model::SENSITIVITY_RANGE;
+        change(&s, |p| {
+            let clamped = v.clamp(lo, hi) as u8;
+            p.x_sensitivity = Some(clamped);
+            if p.y_sensitivity.is_none() {
+                p.y_sensitivity = Some(100);
+            }
+        });
+    });
+    let s = sh.clone();
+    g.on_sens_x_draft(move |text| {
+        let profile = s.state.borrow().selected.clone();
+        let (lo, hi) = model::SENSITIVITY_RANGE;
+        s.set_spin_draft(model::SpinTarget::MouseSensX { profile }, text.as_str(), lo, hi);
+    });
+    let s = sh.clone();
+    g.on_sens_y_changed(move |v| {
+        let profile = s.state.borrow().selected.clone();
+        s.clear_spin_if(&model::SpinTarget::MouseSensY { profile });
+        let (lo, hi) = model::SENSITIVITY_RANGE;
+        change(&s, |p| {
+            let clamped = v.clamp(lo, hi) as u8;
+            p.y_sensitivity = Some(clamped);
+            if p.x_sensitivity.is_none() {
+                p.x_sensitivity = Some(100);
+            }
+        });
+    });
+    let s = sh.clone();
+    g.on_sens_y_draft(move |text| {
+        let profile = s.state.borrow().selected.clone();
+        let (lo, hi) = model::SENSITIVITY_RANGE;
+        s.set_spin_draft(model::SpinTarget::MouseSensY { profile }, text.as_str(), lo, hi);
     });
 
     let s = sh.clone();
@@ -369,13 +481,43 @@ pub fn refresh(win: &AppWindow, loaded: bool, names: &[String], selected: &str, 
     let p = p.unwrap_or(&default);
     let stages: &[u32] = if names.is_empty() { &[] } else { &p.dpi_stages };
     let enabled_n = apex_proto::enabled_stage_count(stages);
+    let eff_y = p.effective_stages_y();
+    g.set_xy_dpi(eff_y.is_some());
+    if g.get_color_stage() >= stages.len() as i32
+        || usize::try_from(g.get_color_stage())
+            .ok()
+            .and_then(|i| stages.get(i))
+            .copied()
+            .unwrap_or(0)
+            == 0
+    {
+        g.set_color_stage(-1);
+    }
 
     let stage_rows: Vec<StageRow> = stages
         .iter()
-        .map(|&d| StageRow {
-            dpi: if d == 0 { 800 } else { d as i32 },
-            pos: view::dpi_to_slider(if d == 0 { 800 } else { d }),
-            slot_enabled: d != 0,
+        .enumerate()
+        .map(|(i, &d)| {
+            let shown_x = if d == 0 { 800 } else { d };
+            let shown_y = eff_y
+                .as_ref()
+                .and_then(|ys| ys.get(i).copied())
+                .filter(|&y| y != 0)
+                .unwrap_or(shown_x);
+            let rgb = p
+                .stage_colors
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| apex_proto::DEFAULT_STAGE_COLORS[i]);
+            StageRow {
+                dpi: shown_x as i32,
+                dpi_y: shown_y as i32,
+                pos: view::dpi_to_slider(shown_x),
+                slot_enabled: d != 0,
+                color_r: i32::from(rgb[0]),
+                color_g: i32::from(rgb[1]),
+                color_b: i32::from(rgb[2]),
+            }
         })
         .collect();
     super::sync_model(g.get_stages(), &stage_rows);
@@ -396,6 +538,10 @@ pub fn refresh(win: &AppWindow, loaded: bool, names: &[String], selected: &str, 
     g.set_angle_snap(p.angle_snap);
     g.set_sleep_set(p.sleep_s.is_some());
     g.set_sleep_s(i32::from(p.sleep_s.unwrap_or(0)));
+    let sens_set = p.x_sensitivity.is_some() || p.y_sensitivity.is_some();
+    g.set_sens_set(sens_set);
+    g.set_sens_x(i32::from(p.x_sensitivity.unwrap_or(100)));
+    g.set_sens_y(i32::from(p.y_sensitivity.unwrap_or(100)));
 }
 
 #[cfg(test)]
@@ -414,6 +560,7 @@ mod tests {
             angle_snap: false,
             sleep_s: Some(300),
             keys: vec!["01 00 F0 00".into(); 6],
+            ..Profile::default()
         };
         let snap = MouseSnapshot::from_profile(&base);
         assert_eq!(read_guard(Some(&snap), Some(&snap), false), ReadGuard::Apply);
@@ -475,19 +622,27 @@ mod tests {
         let incoming = Profile {
             name: "Farklı".into(),
             dpi_stages: vec![400, 3200],
+            dpi_stages_y: vec![0, 3600],
+            stage_colors: vec![[1, 2, 3], [4, 5, 6]],
             active_stage: 0,
             report_rate_hz: 4000,
             debounce_ms: 2,
             lift_cutoff: 2,
             angle_snap: true,
             sleep_s: None,
+            x_sensitivity: Some(120),
+            y_sensitivity: Some(95),
             keys: vec!["FF FF FF FF".into(); 6],
         };
         fill_from_mouse(&mut target, incoming);
         assert_eq!(target.name, "Oyun");
         assert!(target.keys.is_empty());
         assert_eq!(target.dpi_stages, vec![400, 3200]);
+        assert_eq!(target.dpi_stages_y, vec![0, 3600]);
+        assert_eq!(target.stage_colors, vec![[1, 2, 3], [4, 5, 6]]);
         assert_eq!(target.report_rate_hz, 4000);
         assert_eq!(target.sleep_s, None);
+        assert_eq!(target.x_sensitivity, Some(120));
+        assert_eq!(target.y_sensitivity, Some(95));
     }
 }
