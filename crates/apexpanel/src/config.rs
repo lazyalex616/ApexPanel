@@ -317,20 +317,17 @@ impl Config {
             w.push("Pil eşikleri düzeltildi (1-100 aralığı, azalan sıra)".into());
         }
 
-        let mut seen: Vec<String> = Vec::new();
-        let mut kept = Vec::with_capacity(self.profiles.len());
-        for p in std::mem::take(&mut self.profiles) {
-            if seen.contains(&p.name) {
+        let mut seen = std::collections::HashSet::with_capacity(self.profiles.len());
+        self.profiles.retain(|p| {
+            let first = seen.insert(p.name.clone());
+            if !first {
                 w.push(format!(
                     "Profil '{}' birden çok kez tanımlı, ilki kullanılacak",
                     p.name
                 ));
-            } else {
-                seen.push(p.name.clone());
-                kept.push(p);
             }
-        }
-        self.profiles = kept;
+            first
+        });
 
         for p in &mut self.profiles {
             let name = p.name.clone();
@@ -383,7 +380,7 @@ impl Config {
         }
 
         for g in &self.games {
-            if self.profile(&g.profile).is_none() {
+            if !seen.contains(&g.profile) {
                 w.push(format!(
                     "Oyun '{}' var olmayan '{}' profiline bağlı, yok sayılacak",
                     g.exe, g.profile
@@ -770,6 +767,32 @@ mod tests {
         plain.save(&path).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("keys"));
         assert_eq!(Config::load(&path).0, plain);
+    }
+
+    #[test]
+    fn duplicate_profiles_keep_first_values_order_and_case_sensitive_bindings() {
+        let mut cfg = Config::default();
+        for (name, debounce_ms) in [("B", 1), ("a", 2), ("B", 3), ("A", 4)] {
+            cfg.profiles.push(Profile {
+                name: name.into(),
+                debounce_ms,
+                ..Profile::default()
+            });
+        }
+        for name in ["B", "b", "A", "a"] {
+            cfg.games.push(GameBinding {
+                exe: format!("{name}.exe"),
+                profile: name.into(),
+            });
+        }
+        let warnings = cfg.sanitize();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("'B'"));
+        assert!(warnings[1].contains("b.exe"));
+        assert_eq!(cfg.profiles.len(), 3);
+        assert_eq!(cfg.profiles[0].debounce_ms, 1);
+        assert_eq!(cfg.profiles[1].name, "a");
+        assert_eq!(cfg.profiles[2].name, "A");
     }
 
     #[test]
