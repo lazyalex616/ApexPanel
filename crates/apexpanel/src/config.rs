@@ -289,21 +289,22 @@ impl Config {
     }
 
     /// Keep the live pin consistent with the last successful atomic replacement.
-    pub fn save_pin(&mut self, path: &Path, name: Option<String>) -> Result<(), String> {
+    /// Returns `Ok(true)` when the pin changed and was written to disk, or `Ok(false)` when unchanged.
+    pub fn save_pin(&mut self, path: &Path, name: Option<String>) -> Result<bool, String> {
         if let Some(n) = &name {
             if self.profile(n).is_none() {
                 return Err(format!("Profil bulunamadı: {n}"));
             }
         }
         if self.pinned_profile == name {
-            return Ok(());
+            return Ok(false);
         }
         let previous = std::mem::replace(&mut self.pinned_profile, name);
         if let Err(e) = self.save(path) {
             self.pinned_profile = previous;
             return Err(format!("Ayarlar kaydedilemedi: {e}"));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Geçersiz değerleri kırpar; yapılan düzeltmeleri Türkçe uyarı olarak döndürür.
@@ -490,12 +491,12 @@ mod tests {
                 ..Profile::default()
             });
         }
-        cfg.save_pin(&path, Some("A".into())).unwrap();
+        assert_eq!(cfg.save_pin(&path, Some("A".into())).unwrap(), true);
         let saved = std::fs::read(&path).unwrap();
         // A directory at the staging path forces a write error on every platform.
         let blocker = path.with_extension("toml.tmp");
         std::fs::create_dir(&blocker).unwrap();
-        cfg.save_pin(&path, Some("A".into())).unwrap();
+        assert_eq!(cfg.save_pin(&path, Some("A".into())).unwrap(), false);
         for next in [Some("missing".into()), Some("B".into()), None] {
             assert!(cfg.save_pin(&path, next).is_err());
             assert_eq!(cfg.pinned_profile.as_deref(), Some("A"));
@@ -503,7 +504,8 @@ mod tests {
             assert_eq!(Config::load(&path).0.pinned_profile, cfg.pinned_profile);
         }
         std::fs::remove_dir(blocker).unwrap();
-        cfg.save_pin(&path, None).unwrap();
+        assert_eq!(cfg.save_pin(&path, None).unwrap(), true);
+        assert_eq!(cfg.save_pin(&path, None).unwrap(), false);
         assert!(Config::load(&path).0.pinned_profile.is_none());
     }
 

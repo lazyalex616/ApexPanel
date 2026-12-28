@@ -326,13 +326,13 @@ impl Hub {
         }
     }
 
-    fn pin(&mut self, name: Option<String>) -> Result<(), String> {
+    fn pin(&mut self, name: Option<String>) -> Result<bool, String> {
         if self.config_broken {
             return Err("Ayar dosyası bozuk; profil sabitlenemedi.".into());
         }
-        self.cfg.save_pin(&self.cfg_path, name)?;
+        let changed = self.cfg.save_pin(&self.cfg_path, name)?;
         self.evaluate_foreground();
-        Ok(())
+        Ok(changed)
     }
 
     fn pin_from_tray(&mut self, name: Option<String>) {
@@ -584,7 +584,7 @@ impl Hub {
                 }
             }
             PipeRequest::Pin { name } => match self.pin(name) {
-                Ok(()) => PipeResponse::ok_empty(),
+                Ok(changed) => PipeResponse::ok(serde_json::json!({ "changed": changed })),
                 Err(e) => PipeResponse::err(e),
             },
             PipeRequest::KillHelper => match guard::terminate_helpers() {
