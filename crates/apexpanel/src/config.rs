@@ -3,6 +3,7 @@
 use crate::logic::screen_policy::MIN_AUTO_MINUTES;
 use apex_proto::keys::{code_to_hex, is_supported, parse_code_hex, LEFT_CLICK};
 use apex_proto::screen::LAYERS;
+use apex_proto::{enabled_stage_count, first_enabled_stage, sanitize_slot_dpi, MAX_DPI_STAGES};
 use apex_screen::Design;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -10,12 +11,19 @@ use std::path::{Path, PathBuf};
 
 /// Aygıtın desteklediği tarama hızları (Hz).
 const REPORT_RATES: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
-pub const MAX_STAGES: usize = 8;
+pub const MAX_STAGES: usize = MAX_DPI_STAGES;
+
+fn default_autostart_silent() -> bool {
+    true
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "kebab-case", default)]
 pub struct Config {
+    pub language: crate::i18n::LanguagePref,
     pub autostart: bool,
+    #[serde(default = "default_autostart_silent")]
+    pub autostart_silent: bool,
     pub battery: BatteryCfg,
     pub osd: OsdCfg,
     pub default_profile: String,
@@ -142,7 +150,9 @@ pub struct GameBinding {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            language: crate::i18n::LanguagePref::Auto,
             autostart: true,
+            autostart_silent: true,
             battery: BatteryCfg::default(),
             osd: OsdCfg::default(),
             default_profile: "Varsayılan".into(),
@@ -242,10 +252,11 @@ fn sanitize_keys(name: &str, keys: &mut Vec<String>) -> Option<String> {
 /// Uyku süresi üst sınırı (saniye).
 pub const SLEEP_MAX_S: u16 = 3600;
 
-/// 50'nin katına en yakına yuvarlar (eşitlikte aşağı), sonra 50..=42000'e kırpar.
-fn clamp_dpi(v: u32) -> u32 {
-    let r = (v.saturating_add(24) / 50) * 50;
-    r.clamp(50, 42000)
+impl Profile {
+    /// Profilde en az bir etkin (sıfır olmayan) fiziksel DPI yuvası var mı?
+    pub fn has_usable_dpi(&self) -> bool {
+        enabled_stage_count(&self.dpi_stages) > 0
+    }
 }
 
 impl Config {
@@ -293,7 +304,11 @@ impl Config {
     pub fn save_pin(&mut self, path: &Path, name: Option<String>) -> Result<bool, String> {
         if let Some(n) = &name {
             if self.profile(n).is_none() {
-                return Err(format!("Profil bulunamadı: {n}"));
+                return Err(match crate::i18n::locale() {
+                    crate::i18n::Locale::En => format!("Profile not found: {n}"),
+                    crate::i18n::Locale::ZhCn => format!("未找到配置：{n}"),
+                    crate::i18n::Locale::Tr => format!("Profil bulunamadı: {n}"),
+                });
             }
         }
         if self.pinned_profile == name {
@@ -302,7 +317,11 @@ impl Config {
         let previous = std::mem::replace(&mut self.pinned_profile, name);
         if let Err(e) = self.save(path) {
             self.pinned_profile = previous;
-            return Err(format!("Ayarlar kaydedilemedi: {e}"));
+            return Err(match crate::i18n::locale() {
+                crate::i18n::Locale::En => format!("Could not save settings: {e}"),
+                crate::i18n::Locale::ZhCn => format!("无法保存设置：{e}"),
+                crate::i18n::Locale::Tr => format!("Ayarlar kaydedilemedi: {e}"),
+            });
         }
         Ok(true)
     }
@@ -350,7 +369,7 @@ impl Config {
 
         for p in &mut self.profiles {
             let name = p.name.clone();
-            let dpi: Vec<u32> = p.dpi_stages.iter().map(|&v| clamp_dpi(v)).collect();
+            let dpi: Vec<u32> = p.dpi_stages.iter().map(|&v| sanitize_slot_dpi(v)).collect();
             if dpi != p.dpi_stages {
                 w.push(format!(
                     "Profil '{name}': DPI değerleri 50'nin katına ve 50-42000 aralığına düzeltildi"
@@ -363,14 +382,21 @@ impl Config {
                     "Profil '{name}': en fazla {MAX_STAGES} DPI kademesi kullanılır"
                 ));
             }
-            if p.dpi_stages.is_empty() {
+            if !p.has_usable_dpi() {
                 w.push(format!(
                     "Profil '{name}': DPI listesi boş, profil uygulanmayacak"
                 ));
-            }
-            if p.active_stage as usize >= p.dpi_stages.len() && p.active_stage != 0 {
-                p.active_stage = 0;
-                w.push(format!("Profil '{name}': etkin kademe 0 yapıldı"));
+                if p.active_stage != 0 {
+                    p.active_stage = 0;
+                    w.push(format!("Profil '{name}': etkin kademe 0 yapıldı"));
+                }
+            } else if let Some(first) = first_enabled_stage(&p.dpi_stages) {
+                if usize::from(p.active_stage) >= p.dpi_stages.len()
+                    || p.dpi_stages[usize::from(p.active_stage)] == 0
+                {
+                    p.active_stage = first;
+                    w.push(format!("Profil '{name}': etkin kademe {first} yapıldı"));
+                }
             }
             if !REPORT_RATES.contains(&p.report_rate_hz) {
                 w.push(format!(
@@ -442,6 +468,14 @@ mod tests {
         assert_eq!(cfg.screen.auto_design, None);
         assert_eq!(cfg.screen.auto_min_minutes, 30);
         assert!(cfg.screen.clock_sync);
+        assert!(cfg.autostart_silent, "legacy config defaults to silent startup");
+        assert_eq!(cfg.language, crate::i18n::LanguagePref::Auto);
+        let non_silent: Config =
+            toml::from_str("autostart = false\nautostart-silent = false\nlanguage = \"zh-cn\"\n")
+                .unwrap();
+        assert!(!non_silent.autostart);
+        assert!(!non_silent.autostart_silent);
+        assert_eq!(non_silent.language, crate::i18n::LanguagePref::ZhCn);
         // Eski sürümün kaldırılan anahtarı yok sayılır.
         let old: Config = toml::from_str("[screen]\ngif-enabled = false\n").unwrap();
         assert_eq!(old.screen, ScreenCfg::default());
@@ -637,6 +671,43 @@ mod tests {
         let mut empty = Config::default();
         empty.sanitize();
         assert!(empty.profiles.is_empty());
+
+        // Seyrek fiziksel DPI yuvaları (`0` kapalı yuva) olduğu gibi korunur; `0` boşluğa
+        // işaret eden `active_stage` ilk etkin yuvaya çekilir.
+        let mut sparse = Config {
+            profiles: vec![
+                Profile {
+                    name: "Live".into(),
+                    dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+                    active_stage: 2,
+                    ..Profile::default()
+                },
+                Profile {
+                    name: "GapActive".into(),
+                    dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+                    active_stage: 0,
+                    ..Profile::default()
+                },
+                Profile {
+                    name: "AllZero".into(),
+                    dpi_stages: vec![0, 0, 0],
+                    active_stage: 1,
+                    ..Profile::default()
+                },
+            ],
+            ..Config::default()
+        };
+        let sw = sparse.sanitize();
+        assert_eq!(
+            sparse.profiles[0].dpi_stages,
+            vec![0, 800, 1000, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(sparse.profiles[0].active_stage, 2);
+        assert_eq!(sparse.profiles[1].active_stage, 1);
+        assert!(!sparse.profiles[2].has_usable_dpi());
+        assert_eq!(sparse.profiles[2].active_stage, 0);
+        assert!(sw.iter().any(|m| m.contains("GapActive") && m.contains("etkin kademe 1")));
+        assert!(sw.iter().any(|m| m.contains("AllZero") && m.contains("DPI listesi boş")));
     }
 
     #[test]
@@ -855,5 +926,44 @@ mod tests {
         };
         let w = cfg.sanitize();
         assert!(w.iter().any(|m| m.contains("x.exe") && m.contains("Yok")));
+    }
+
+    #[test]
+    fn large_profiles_roundtrip_and_failed_save_cleans_up_temp_file() {
+        let profiles: Vec<Profile> = (0..240)
+            .map(|i| Profile {
+                name: format!("Profil-{i:03}"),
+                dpi_stages: vec![0, 800 + (i % 10) * 50, 1600, 0, 0, 0, 0, 0],
+                active_stage: 2,
+                ..Profile::default()
+            })
+            .collect();
+        let games: Vec<GameBinding> = (0..480)
+            .map(|i| GameBinding {
+                exe: format!("game_{i:03}.exe"),
+                profile: format!("Profil-{:03}", i % 240),
+            })
+            .collect();
+        let mut big = Config {
+            default_profile: "Profil-000".into(),
+            profiles,
+            games,
+            ..Config::default()
+        };
+        assert!(big.sanitize().is_empty());
+
+        let t = TmpDir::new("big-and-fail");
+        let ok_path = t.0.join("config.toml");
+        big.save(&ok_path).unwrap();
+        let (loaded, out) = Config::load(&ok_path);
+        assert_eq!(out, LoadOutcome::Loaded(vec![]));
+        assert_eq!(loaded.profiles.len(), 240);
+        assert_eq!(loaded.games.len(), 480);
+
+        // Hedef bir klasör olduğunda atomik rename başarısız olur ve `.toml.tmp` temizlenir.
+        let blocked_target = t.0.join("dir_as_file.toml");
+        std::fs::create_dir_all(&blocked_target).unwrap();
+        assert!(big.save(&blocked_target).is_err());
+        assert!(!blocked_target.with_extension("toml.tmp").exists());
     }
 }

@@ -4,7 +4,7 @@
 use super::{model, view, AppWindow, MouseState, Shell, StageRow};
 use crate::config::{Profile, SLEEP_MAX_S};
 use crate::ipc::PipeRequest;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, VecModel};
 use std::rc::Rc;
 
 /// Açılır listedeki tarama hızları (sıra, `rate-index`).
@@ -148,11 +148,18 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
     });
     let s = sh.clone();
     g.on_stage_activated(move |i| {
+        let idx = i.max(0) as usize;
         change(&s, |p| {
-            if (i.max(0) as usize) < p.dpi_stages.len() {
-                p.active_stage = i as u8;
+            if p.dpi_stages.get(idx).copied().unwrap_or(0) != 0 {
+                p.active_stage = idx as u8;
             }
         });
+    });
+    let s = sh.clone();
+    g.on_stage_enabled(move |i| {
+        s.commit_pending_spin();
+        let idx = i.max(0) as usize;
+        change(&s, |p| model::enable_stage(p, idx));
     });
     let s = sh.clone();
     g.on_stage_added(move || {
@@ -229,14 +236,16 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
             return;
         }
         s.commit_pending_spin();
-        // Okuma sürerken seçim ya da fare ayarları değişebilir: istek anındaki profil ve fare alanlarını sakla.
-        let (target, original) = {
+        // Okuma sürerken seçim ya da fare ayarları değişebilir: istek anındaki profil ve fare alanlarını sakla;
+        // hiç profil yokken başlatıldıysa yeni yerel varsayılan profil oluşturulur.
+        let (target, original, started_empty) = {
             let st = s.state.borrow();
+            let started_empty = st.cfg.profiles.is_empty();
             let target = st.selected.clone();
             let original = st.cfg.profile(&target).map(MouseSnapshot::from_profile);
-            (target, original)
+            (target, original, started_empty)
         };
-        if original.is_none() {
+        if !started_empty && original.is_none() {
             return;
         }
         win.global::<MouseState>().set_reading(true);
@@ -245,9 +254,47 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
                 win.global::<MouseState>().set_reading(false);
             }
             match Shell::ok_data(res).and_then(|d| {
-                serde_json::from_value::<Profile>(d).map_err(|e| format!("Beklenmeyen cevap: {e}"))
+                serde_json::from_value::<Profile>(d).map_err(|e| match crate::i18n::locale() {
+                    crate::i18n::Locale::En => format!("Unexpected response: {e}"),
+                    crate::i18n::Locale::ZhCn => format!("响应格式异常：{e}"),
+                    crate::i18n::Locale::Tr => format!("Beklenmeyen cevap: {e}"),
+                })
             }) {
                 Ok(m) => {
+                    let ok_msg = crate::i18n::pick(
+                        "Mouse settings read.",
+                        "已读取鼠标设置。",
+                        "Fare ayarları okundu.",
+                    );
+                    if started_empty {
+                        if sh.state.borrow().cfg.profiles.is_empty() && !sh.state.borrow().dirty {
+                            sh.reset_spin_inputs();
+                            sh.state.borrow_mut().import_first_profile(m);
+                            sh.refresh_all();
+                            sh.info(ok_msg, false);
+                        } else {
+                            sh.info(
+                                crate::i18n::pick(
+                                    "Read settings discarded: profiles changed in the meantime.",
+                                    "未应用读取结果：配置列表在此期间已变化。",
+                                    "Okunan ayarlar uygulanmadı: bu sırada profiller değişti.",
+                                ),
+                                true,
+                            );
+                        }
+                        return;
+                    }
+                    let missing_msg = || match crate::i18n::locale() {
+                        crate::i18n::Locale::En => {
+                            format!("Read settings discarded: profile \"{target}\" no longer exists.")
+                        }
+                        crate::i18n::Locale::ZhCn => {
+                            format!("未应用读取结果：配置“{target}”已不存在。")
+                        }
+                        crate::i18n::Locale::Tr => {
+                            format!("Okunan ayarlar uygulanmadı: \"{target}\" profili artık yok.")
+                        }
+                    };
                     let current = sh
                         .state
                         .borrow()
@@ -258,21 +305,22 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
                         mouse_spin_draft_matches(sh.pending_spin.borrow().as_ref(), &target);
                     match read_guard(original.as_ref(), current.as_ref(), has_draft) {
                         ReadGuard::Missing => {
-                            sh.info(
-                                format!(
-                                    "Okunan ayarlar uygulanmadı: \"{target}\" profili artık yok."
-                                ),
-                                true,
-                            );
+                            sh.info(missing_msg(), true);
                             return;
                         }
                         ReadGuard::Changed => {
-                            sh.info(
-                                format!(
+                            let msg = match crate::i18n::locale() {
+                                crate::i18n::Locale::En => format!(
+                                    "Read settings discarded: settings for profile \"{target}\" changed in the meantime."
+                                ),
+                                crate::i18n::Locale::ZhCn => format!(
+                                    "未应用读取结果：配置“{target}”的参数在此期间已修改。"
+                                ),
+                                crate::i18n::Locale::Tr => format!(
                                     "Okunan ayarlar uygulanmadı: \"{target}\" profilinin ayarları bu sırada değişti."
                                 ),
-                                true,
-                            );
+                            };
+                            sh.info(msg, true);
                             return;
                         }
                         ReadGuard::Apply => {}
@@ -286,61 +334,54 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
                         sh.reset_spin_inputs();
                     }
                     if change_named(sh, &target, |p| fill_from_mouse(p, m)) {
-                        sh.info("Fare ayarları okundu.", false);
+                        sh.info(ok_msg, false);
                     } else {
-                        sh.info(
-                            format!("Okunan ayarlar uygulanmadı: \"{target}\" profili artık yok."),
-                            true,
-                        );
+                        sh.info(missing_msg(), true);
                     }
                 }
-                Err(e) => sh.info(format!("Fareden okunamadı: {e}"), true),
+                Err(e) => {
+                    let err_msg = match crate::i18n::locale() {
+                        crate::i18n::Locale::En => format!("Could not read from mouse: {e}"),
+                        crate::i18n::Locale::ZhCn => format!("无法从鼠标读取：{e}"),
+                        crate::i18n::Locale::Tr => format!("Fareden okunamadı: {e}"),
+                    };
+                    sh.info(err_msg, true);
+                }
             }
         });
     });
 }
 
 /// Durumu arayüze yazar (yalnızca değişen değerler dokunulur).
-pub fn refresh(win: &AppWindow, names: &[String], selected: &str, p: Option<&Profile>) {
+pub fn refresh(win: &AppWindow, loaded: bool, names: &[String], selected: &str, p: Option<&Profile>) {
     let g = win.global::<MouseState>();
+    g.set_loaded(loaded);
     g.set_ready(p.is_some());
-
-    let shared: Vec<SharedString> = names.iter().map(|n| n.as_str().into()).collect();
-    let current: Vec<SharedString> = g.get_profile_names().iter().collect();
-    if current != shared {
-        g.set_profile_names(ModelRc::new(VecModel::from(shared)));
-    }
-    g.set_profile_index(
-        names
-            .iter()
-            .position(|n| n == selected)
-            .map_or(-1, |i| i as i32),
+    super::sync_profile_list(
+        g.get_profile_names(),
+        |m| g.set_profile_names(m),
+        |i| g.set_profile_index(i),
+        names,
+        selected,
     );
 
     let default = Profile::default();
     let p = p.unwrap_or(&default);
     let stages: &[u32] = if names.is_empty() { &[] } else { &p.dpi_stages };
+    let enabled_n = apex_proto::enabled_stage_count(stages);
 
-    let rows = g.get_stages();
-    if let Some(vm) = rows.as_any().downcast_ref::<VecModel<StageRow>>() {
-        for (i, &d) in stages.iter().enumerate() {
-            let row = StageRow {
-                dpi: d as i32,
-                pos: view::dpi_to_slider(d),
-            };
-            if i >= vm.row_count() {
-                vm.push(row);
-            } else if vm.row_data(i).as_ref() != Some(&row) {
-                vm.set_row_data(i, row);
-            }
-        }
-        while vm.row_count() > stages.len() {
-            vm.remove(vm.row_count() - 1);
-        }
-    }
+    let stage_rows: Vec<StageRow> = stages
+        .iter()
+        .map(|&d| StageRow {
+            dpi: if d == 0 { 800 } else { d as i32 },
+            pos: view::dpi_to_slider(if d == 0 { 800 } else { d }),
+            slot_enabled: d != 0,
+        })
+        .collect();
+    super::sync_model(g.get_stages(), &stage_rows);
     g.set_active_stage(i32::from(p.active_stage));
-    g.set_can_add_stage(stages.len() < crate::config::MAX_STAGES);
-    g.set_can_remove_stage(stages.len() > 1);
+    g.set_can_add_stage(enabled_n < crate::config::MAX_STAGES);
+    g.set_can_remove_stage(enabled_n > 1);
     g.set_rate_index(
         RATES
             .iter()

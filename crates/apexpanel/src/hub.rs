@@ -102,10 +102,22 @@ const PIPE_TIMEOUT_DEVICE: std::time::Duration = std::time::Duration::from_secs(
 const PIPE_TIMEOUT_RESTORE: std::time::Duration = std::time::Duration::from_secs(120);
 
 const SET_CONFIG_HEADROOM: usize = 96;
-const IPC_CONFIG_TOO_LARGE_LOAD: &str =
-    "Ayarlar 64 KiB yerel iletişim sınırını aşıyor; ayar penceresinde açılamadı.";
-const IPC_CONFIG_TOO_LARGE_SAVE: &str =
-    "Ayarlar 64 KiB yerel iletişim sınırını aşıyor; kaydedilmedi.";
+
+fn ipc_config_too_large_load() -> &'static str {
+    crate::i18n::pick(
+        "Settings exceed the 64 KiB local IPC limit and cannot be opened in Settings.",
+        "配置内容超过 64 KiB 本地通信上限，无法在设置窗口中打开。",
+        "Ayarlar 64 KiB yerel iletişim sınırını aşıyor; ayar penceresinde açılamadı.",
+    )
+}
+
+fn ipc_config_too_large_save() -> &'static str {
+    crate::i18n::pick(
+        "Settings exceed the 64 KiB local IPC limit and were not saved.",
+        "配置内容超过 64 KiB 本地通信上限，未能保存。",
+        "Ayarlar 64 KiB yerel iletişim sınırını aşıyor; kaydedilmedi.",
+    )
+}
 
 fn fits_pipe_budget(resp: &PipeResponse, headroom: usize) -> bool {
     serde_json::to_vec(resp).is_ok_and(|b| b.len().saturating_add(headroom) <= pipe::MAX_LINE)
@@ -116,13 +128,13 @@ pub(crate) fn get_config_response(cfg: &Config) -> PipeResponse {
     if fits_pipe_budget(&resp, 0) {
         resp
     } else {
-        PipeResponse::err(IPC_CONFIG_TOO_LARGE_LOAD)
+        PipeResponse::err(ipc_config_too_large_load())
     }
 }
 
 fn fit_set_config_warnings(cfg: &Config, warnings: Vec<String>) -> Result<Vec<String>, String> {
     if !fits_pipe_budget(&PipeResponse::from_data(Ok(cfg)), 0) {
-        return Err(IPC_CONFIG_TOO_LARGE_SAVE.into());
+        return Err(ipc_config_too_large_save().into());
     }
     let fits = |w: &[String]| {
         let probe = PipeResponse::ok(serde_json::json!({ "config": cfg, "warnings": w }));
@@ -132,10 +144,13 @@ fn fit_set_config_warnings(cfg: &Config, warnings: Vec<String>) -> Result<Vec<St
         return Ok(warnings);
     }
     if warnings.len() > 1 {
-        let summary = vec![
-            warnings[0].clone(),
-            format!("(+{} düzeltme daha)", warnings.len() - 1),
-        ];
+        let rest = warnings.len() - 1;
+        let more = match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("(+{rest} more adjustments)"),
+            crate::i18n::Locale::ZhCn => format!("（另有 {rest} 项修正）"),
+            crate::i18n::Locale::Tr => format!("(+{rest} düzeltme daha)"),
+        };
+        let summary = vec![warnings[0].clone(), more];
         if fits(&summary) {
             return Ok(summary);
         }
@@ -143,24 +158,74 @@ fn fit_set_config_warnings(cfg: &Config, warnings: Vec<String>) -> Result<Vec<St
     if fits(&[]) {
         return Ok(Vec::new());
     }
-    Err(IPC_CONFIG_TOO_LARGE_SAVE.into())
+    Err(ipc_config_too_large_save().into())
 }
 
 /// Arayüzden gelen config'te hub'ın yönettiği alanları (yedek yolu, kablolu yazma) mevcut
-/// değerinde tutar: arayüz bunları göstermez/değiştirmez, eski kopyası değişikliğin üzerine
-/// yazmamalı (`wired_write` yalnızca `config.toml`'dan ve uygulama yeniden başlayınca değişir).
+/// değerinde tutar; ayrıca arayüz henüz profil yokken açılıp yalnızca yerel ayar kaydettiyse
+/// bu sırada arka planın içe aktardığı `FirstProfile` silinmez.
 fn keep_hub_owned(new: &mut Config, cur: &Config) {
     new.backup_path = cur.backup_path.clone();
     new.wired_write = cur.wired_write;
+    if new.profiles.is_empty() && !cur.profiles.is_empty() {
+        new.profiles = cur.profiles.clone();
+        if new.profile(&cur.default_profile).is_some() {
+            new.default_profile = cur.default_profile.clone();
+        }
+        if new.pinned_profile.is_none() {
+            new.pinned_profile = cur.pinned_profile.clone();
+        }
+    }
+}
+
+/// Kayıt defteri güncellemesi başarısız olursa `new.autostart` eski değerine geri alınır ki
+/// `config.toml`, tepsi menüsü ve ayarlar penceresi gerçek `Run` kaydıyla tutarlı kalsın.
+fn sync_autostart_with_rollback(
+    backend: &mut dyn autostart::RunBackend,
+    old_autostart: bool,
+    new_cfg: &mut Config,
+    exe: &std::path::Path,
+) -> Option<String> {
+    if new_cfg.autostart == old_autostart || exe.as_os_str().is_empty() {
+        return None;
+    }
+    match autostart::set_with(backend, new_cfg.autostart, exe) {
+        Ok(()) => None,
+        Err(e) => {
+            new_cfg.autostart = old_autostart;
+            Some(match crate::i18n::locale() {
+                crate::i18n::Locale::En => format!("Could not update Windows startup: {e}"),
+                crate::i18n::Locale::ZhCn => format!("无法更新开机启动项：{e}"),
+                crate::i18n::Locale::Tr => format!("Açılışta başlatma ayarlanamadı: {e}"),
+            })
+        }
+    }
+}
+
+/// `SetConfig` sonrasında fare profilinin yeniden değerlendirilip değerlendirilmeyeceğini belirler:
+/// `(active_profile_sifirlansin_mi, evaluate_foreground_calissin_mi)`.
+/// Yalnızca yerel ayarlar (ekran, pil/OSD, açılış, dil, geçiş gecikmesi) değiştiyse fareye
+/// gereksiz `ApplyProfile` gönderilmez.
+fn should_reevaluate_mouse(old: &Config, new: &Config, active: Option<&str>) -> (bool, bool) {
+    if new.profiles.is_empty() {
+        return (active.is_some(), false);
+    }
+    let profiles_changed = old.profiles != new.profiles;
+    let routing_changed = old.default_profile != new.default_profile
+        || old.pinned_profile != new.pinned_profile
+        || old.games != new.games;
+    (profiles_changed, profiles_changed || routing_changed)
 }
 
 /// Boru isteği süre içinde cevaplanmadığında dönen ileti.
 fn timeout_message(req: &PipeRequest) -> &'static str {
     match req {
-        PipeRequest::RestoreBackup => {
-            "zaman aşımı: geri yükleme cihazda sürüyor olabilir, bitmesini bekleyin"
-        }
-        _ => "zaman aşımı",
+        PipeRequest::RestoreBackup => crate::i18n::pick(
+            "timeout: restore may still be running on the device, please wait",
+            "超时：设备端恢复操作可能仍在进行中，请稍候",
+            "zaman aşımı: geri yükleme cihazda sürüyor olabilir, bitmesini bekleyin",
+        ),
+        _ => crate::i18n::pick("timeout", "请求超时", "zaman aşımı"),
     }
 }
 
@@ -207,9 +272,7 @@ fn stamp() -> String {
     )
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
+use crate::wide;
 
 /// Pil, ayarlı en yüksek uyarı eşiğinin altına indi mi (simge kırmızı olur).
 fn is_warn(pct: Option<u8>, thresholds: &[u8]) -> bool {
@@ -231,10 +294,16 @@ fn track_error(cur: &mut Option<String>, ev: &AppEvent) {
 /// Orijinal sürücü arka plan sürecini kapatma hatasının kullanıcı metni (hub ve sihirbaz ortak).
 pub(crate) fn kill_error_text(err: KillError) -> &'static str {
     match err {
-        KillError::UiRunning => "Orijinal Ajazz programı çalışıyor; önce onu kapatın.",
-        KillError::Failed => {
-            "Süreç kapatılamadı. Görev Yöneticisi'nden iot_driver sürecini sonlandırın."
-        }
+        KillError::UiRunning => crate::i18n::pick(
+            "The official Ajazz app is running; close it first.",
+            "黑爵官方驱动界面正在运行，请先将其关闭。",
+            "Orijinal Ajazz programı çalışıyor; önce onu kapatın.",
+        ),
+        KillError::Failed => crate::i18n::pick(
+            "Could not close process. End iot_driver in Task Manager.",
+            "无法结束进程，请在任务管理器中手动结束 iot_driver。",
+            "Süreç kapatılamadı. Görev Yöneticisi'nden iot_driver sürecini sonlandırın.",
+        ),
     }
 }
 
@@ -374,13 +443,22 @@ impl Hub {
             return;
         }
         if let Err(e) = self.cfg.save(&self.cfg_path) {
-            tray::notify(self.hwnd, "Ayarlar kaydedilemedi", &e.to_string());
+            tray::notify(
+                self.hwnd,
+                crate::i18n::pick("Could not save settings", "无法保存设置", "Ayarlar kaydedilemedi"),
+                &e.to_string(),
+            );
         }
     }
 
     fn pin(&mut self, name: Option<String>) -> Result<bool, String> {
         if self.config_broken {
-            return Err("Ayar dosyası bozuk; profil sabitlenemedi.".into());
+            return Err(crate::i18n::pick(
+                "Settings file is corrupted; cannot pin profile.",
+                "配置文件已损坏，无法固定配置。",
+                "Ayar dosyası bozuk; profil sabitlenemedi.",
+            )
+            .into());
         }
         let changed = self.cfg.save_pin(&self.cfg_path, name)?;
         if changed {
@@ -412,7 +490,7 @@ impl Hub {
     fn apply_profile(&mut self, name: String) {
         // Varsayılan profil cihazın 0. yuvasında, öteki hepsi 1. yuvada durur.
         let slot = u8::from(name != self.cfg.default_profile);
-        let usable = self.cfg.profile(&name).filter(|p| !p.dpi_stages.is_empty());
+        let usable = self.cfg.profile(&name).filter(|p| p.has_usable_dpi());
         let mut queued = false;
         if let (Some(tx), Some(p)) = (&self.device_tx, usable) {
             let cmd = DeviceCmd::ApplyProfile {
@@ -447,7 +525,12 @@ impl Hub {
     /// Stand ekranına şu an yazılabilir mi (değilse nedeni).
     fn screen_ready(&self) -> Result<(), String> {
         if self.device_tx.is_none() {
-            return Err("Aygıt işçisi çalışmıyor".into());
+            return Err(crate::i18n::pick(
+                "Device worker is not running",
+                "设备后台线程未运行",
+                "Aygıt işçisi çalışmıyor",
+            )
+            .into());
         }
         if self.driver_conflict {
             return Err(UploadError::DriverRunning.to_string());
@@ -455,15 +538,27 @@ impl Hub {
         match &self.device {
             Some(d) if d.screen => Ok(()),
             Some(d) if d.connected => Err(UploadError::NotDongle.to_string()),
-            _ => Err("Stand bağlı değil".into()),
+            _ => Err(crate::i18n::pick(
+                "Dock is not connected",
+                "底座未连接",
+                "Stand bağlı değil",
+            )
+            .into()),
         }
     }
 
     fn send_job(&mut self, job: ScreenJob) {
         self.send_cmd(DeviceCmd::Screen(job));
         if self.device_tx.is_none() {
-            self.screen
-                .finish(Err("Aygıt işçisi çalışmıyor".into()), None);
+            self.screen.finish(
+                Err(crate::i18n::pick(
+                    "Device worker is not running",
+                    "设备后台线程未运行",
+                    "Aygıt işçisi çalışmıyor",
+                )
+                .into()),
+                None,
+            );
         }
     }
 
@@ -521,7 +616,7 @@ impl Hub {
                 if let Some(&dpi) = st
                     .dpi_stages
                     .get(usize::from(st.active_stage))
-                    .filter(|_| st.mouse_awake)
+                    .filter(|&&v| v != 0 && st.mouse_awake)
                 {
                     self.screen.note_dpi(dpi, std::time::Instant::now());
                 }
@@ -538,25 +633,35 @@ impl Hub {
                 self.screen.note_battery(pct);
                 if let (Some(p), true) = (pct, self.cfg.battery.notify) {
                     if self.alerter.update(p).is_some() && !self.hwnd.is_null() {
-                        tray::notify(
-                            self.hwnd,
-                            "Fare pili azaldı",
-                            &format!("Pil %{p}. Fareyi şarja takın."),
-                        );
+                        let (title, body) = match crate::i18n::locale() {
+                            crate::i18n::Locale::En => (
+                                "Mouse battery low",
+                                format!("Battery is at {p}%. Please charge the mouse."),
+                            ),
+                            crate::i18n::Locale::ZhCn => (
+                                "鼠标电量不足",
+                                format!("当前电量 {p}%，请及时为鼠标充电。"),
+                            ),
+                            crate::i18n::Locale::Tr => (
+                                "Fare pili azaldı",
+                                format!("Pil %{p}. Fareyi şarja takın."),
+                            ),
+                        };
+                        tray::notify(self.hwnd, title, &body);
                     }
                 }
                 self.refresh_tray();
             }
             AppEvent::DpiStage(i) => {
-                let dpi = self.device.as_ref().and_then(|d| {
-                    d.dpi_stages
-                        .get(i as usize)
-                        .map(|&v| (v, d.dpi_stages.len()))
+                let stage_info = self.device.as_mut().and_then(|d| {
+                    let dpi = *d.dpi_stages.get(usize::from(i)).filter(|&&v| v != 0)?;
+                    d.active_stage = i;
+                    Some((dpi, d.dpi_stages.clone()))
                 });
-                if let Some((dpi, n)) = dpi {
+                if let Some((dpi, stages)) = stage_info {
                     self.screen.note_dpi(dpi, std::time::Instant::now());
                     if !self.hwnd.is_null() {
-                        osd::show(&format!("{dpi} DPI"), Some((i, n as u8)), &self.cfg.osd);
+                        osd::show_stages(&format!("{dpi} DPI"), &stages, i, &self.cfg.osd);
                     }
                 }
             }
@@ -564,13 +669,16 @@ impl Hub {
                 if !self.hwnd.is_null() {
                     let line = self.cfg.profile(&name).and_then(|p| {
                         p.dpi_stages
-                            .get(p.active_stage as usize)
-                            .map(|&v| (v, p.active_stage, p.dpi_stages.len() as u8))
+                            .get(usize::from(p.active_stage))
+                            .copied()
+                            .filter(|&v| v != 0)
+                            .map(|dpi| (dpi, p.dpi_stages.as_slice(), p.active_stage))
                     });
                     match line {
-                        Some((dpi, active, n)) => osd::show(
+                        Some((dpi, stages, active)) => osd::show_stages(
                             &format!("{name}\n{dpi} DPI"),
-                            Some((active, n)),
+                            stages,
+                            active,
                             &self.cfg.osd,
                         ),
                         None => osd::show(&name, None, &self.cfg.osd),
@@ -597,8 +705,11 @@ impl Hub {
                     tray::notify(
                         self.hwnd,
                         "ApexPanel",
-                        "Orijinal yazılımın arka plan süreci (iot_driver) açık kalmış; \
-                         Ayarlar penceresinden kapatabilirsiniz.",
+                        crate::i18n::pick(
+                            "The official driver's background process (iot_driver) is still running; you can close it from Settings.",
+                            "黑爵官方后台进程（iot_driver）仍在运行，可在设置窗口中一键结束。",
+                            "Orijinal yazılımın arka plan süreci (iot_driver) açık kalmış; Ayarlar penceresinden kapatabilirsiniz.",
+                        ),
                     );
                 }
             }
@@ -666,30 +777,56 @@ impl Hub {
             PipeRequest::SetConfig { config } => self.set_config(*config),
             PipeRequest::ApplyProfile { name } => {
                 if self.cfg.profile(&name).is_none() {
-                    PipeResponse::err(format!("Profil bulunamadı: {name}"))
+                    PipeResponse::err(match crate::i18n::locale() {
+                        crate::i18n::Locale::En => format!("Profile not found: {name}"),
+                        crate::i18n::Locale::ZhCn => format!("未找到配置：{name}"),
+                        crate::i18n::Locale::Tr => format!("Profil bulunamadı: {name}"),
+                    })
                 } else if self
                     .cfg
                     .profile(&name)
-                    .is_some_and(|p| p.dpi_stages.is_empty())
+                    .is_some_and(|p| !p.has_usable_dpi())
                 {
-                    PipeResponse::err(format!("Profil '{name}' uygulanamaz: DPI listesi boş"))
+                    PipeResponse::err(match crate::i18n::locale() {
+                        crate::i18n::Locale::En => {
+                            format!("Cannot apply profile '{name}': DPI list is empty")
+                        }
+                        crate::i18n::Locale::ZhCn => {
+                            format!("无法应用配置“{name}”：无启用的 DPI 档位")
+                        }
+                        crate::i18n::Locale::Tr => {
+                            format!("Profil '{name}' uygulanamaz: DPI listesi boş")
+                        }
+                    })
                 } else if self.device_tx.is_none() {
-                    PipeResponse::err("Aygıt işçisi çalışmıyor")
+                    PipeResponse::err(crate::i18n::pick(
+                        "Device worker is not running",
+                        "设备后台线程未运行",
+                        "Aygıt işçisi çalışmıyor",
+                    ))
                 } else if self.driver_conflict {
-                    PipeResponse::err("Orijinal AJAZZ sürücüsü açık; yazma durduruldu")
+                    PipeResponse::err(crate::i18n::pick(
+                        "Official AJAZZ driver is open; writes are paused",
+                        "黑爵官方驱动已打开，已暂停写入",
+                        "Orijinal AJAZZ sürücüsü açık; yazma durduruldu",
+                    ))
                 } else if self
                     .device
                     .as_ref()
                     .is_some_and(|d| d.connected && !d.screen)
                     && !self.cfg.wired_write
                 {
-                    PipeResponse::err(device::mouse::WIRED_WRITE_MSG)
+                    PipeResponse::err(device::mouse::wired_write_msg())
                 } else {
                     self.apply_profile(name);
                     if self.profile_pending {
                         PipeResponse::ok(serde_json::json!({ "device_pending": true }))
                     } else {
-                        PipeResponse::err("Aygıt işçisi çalışmıyor")
+                        PipeResponse::err(crate::i18n::pick(
+                            "Device worker is not running",
+                            "设备后台线程未运行",
+                            "Aygıt işçisi çalışmıyor",
+                        ))
                     }
                 }
             }
@@ -763,13 +900,35 @@ impl Hub {
                 self.dispatch(r)
             }
             PipeRequest::ClockSync => {
+                let worker_dead = || {
+                    crate::i18n::pick(
+                        "Device worker is not running",
+                        "设备后台线程未运行",
+                        "Aygıt işçisi çalışmıyor",
+                    )
+                };
                 let r = self.screen_ready().and_then(|()| {
                     if self.screen.busy() {
-                        return Err("Yükleme sürüyor".into());
+                        return Err(crate::i18n::pick(
+                            "Upload in progress",
+                            "正在上传中",
+                            "Yükleme sürüyor",
+                        )
+                        .into());
                     }
-                    self.clock
-                        .manual(std::time::Instant::now())
-                        .map_err(|s| format!("Saat az önce eşitlendi; {s} sn bekleyin"))
+                    self.clock.manual(std::time::Instant::now()).map_err(|s| {
+                        match crate::i18n::locale() {
+                            crate::i18n::Locale::En => {
+                                format!("Clock was just synced; wait {s} s")
+                            }
+                            crate::i18n::Locale::ZhCn => {
+                                format!("刚刚同步过时间，请等待 {s} 秒")
+                            }
+                            crate::i18n::Locale::Tr => {
+                                format!("Saat az önce eşitlendi; {s} sn bekleyin")
+                            }
+                        }
+                    })
                 });
                 match r {
                     Err(e) => PipeResponse::err(e),
@@ -778,7 +937,7 @@ impl Hub {
                         if self.device_tx.is_some() {
                             return;
                         }
-                        PipeResponse::err("Aygıt işçisi çalışmıyor")
+                        PipeResponse::err(worker_dead())
                     }
                 }
             }
@@ -799,7 +958,11 @@ impl Hub {
                     }
                     _ => {
                         self.device_tx = None;
-                        PipeResponse::err("Aygıt işçisi çalışmıyor")
+                        PipeResponse::err(crate::i18n::pick(
+                            "Device worker is not running",
+                            "设备后台线程未运行",
+                            "Aygıt işçisi çalışmıyor",
+                        ))
                     }
                 }
             }
@@ -814,7 +977,7 @@ impl Hub {
         // Yedek yolunu hub yönetir; arayüzden gelen değer yok sayılır.
         keep_hub_owned(&mut new, &self.cfg);
         if !fits_pipe_budget(&PipeResponse::from_data(Ok(&new)), 0) {
-            return PipeResponse::err(IPC_CONFIG_TOO_LARGE_SAVE);
+            return PipeResponse::err(ipc_config_too_large_save());
         }
         warnings.extend(screen_store::import_images(
             &self.cfg_path.with_file_name("screen"),
@@ -824,14 +987,23 @@ impl Hub {
             Ok(w) => w,
             Err(e) => return PipeResponse::err(e),
         };
+        let mut bad_backup = None;
         if self.config_broken && self.cfg_path.exists() {
             let bad = self
                 .cfg_path
                 .with_file_name(format!("config.toml.bad-{}", stamp()));
             if let Err(e) = std::fs::copy(&self.cfg_path, &bad) {
-                return PipeResponse::err(format!("Bozuk ayar dosyası kopyalanamadı: {e}"));
+                return PipeResponse::err(match crate::i18n::locale() {
+                    crate::i18n::Locale::En => format!("Could not back up broken config file: {e}"),
+                    crate::i18n::Locale::ZhCn => format!("无法备份损坏的配置文件：{e}"),
+                    crate::i18n::Locale::Tr => format!("Bozuk ayar dosyası kopyalanamadı: {e}"),
+                });
             }
-            warnings.push(format!("Bozuk dosya {} olarak saklandı", bad.display()));
+            warnings.push(match crate::i18n::locale() {
+                crate::i18n::Locale::En => format!("Broken file saved as {}", bad.display()),
+                crate::i18n::Locale::ZhCn => format!("已将损坏的文件备份为 {}", bad.display()),
+                crate::i18n::Locale::Tr => format!("Bozuk dosya {} olarak saklandı", bad.display()),
+            });
             warnings = match fit_set_config_warnings(&new, warnings) {
                 Ok(w) => w,
                 Err(e) => {
@@ -839,25 +1011,51 @@ impl Hub {
                     return PipeResponse::err(e);
                 }
             };
+            bad_backup = Some(bad);
+        }
+        if let Some(w) = sync_autostart_with_rollback(
+            &mut autostart::Win32RunBackend,
+            self.cfg.autostart,
+            &mut new,
+            &self.exe,
+        ) {
+            warnings.push(w);
+            warnings = fit_set_config_warnings(&new, warnings).unwrap_or_default();
         }
         if let Err(e) = new.save(&self.cfg_path) {
-            return PipeResponse::err(format!("Ayarlar kaydedilemedi: {e}"));
-        }
-        // Yalnızca seçenek değiştiyse: başka yoldan çalışan kopya her kayıtta Run yolunu değiştirmesin.
-        if new.autostart != self.cfg.autostart && !self.exe.as_os_str().is_empty() {
-            if let Err(e) = autostart::set(new.autostart, &self.exe) {
-                warnings.push(format!("Açılışta başlatma ayarlanamadı: {e}"));
-                warnings = fit_set_config_warnings(&new, warnings).unwrap_or_default();
+            // Disk kaydı da başarısızsa kayıt defterini eski durumuna döndür.
+            if new.autostart != self.cfg.autostart && !self.exe.as_os_str().is_empty() {
+                let _ = autostart::set(self.cfg.autostart, &self.exe);
             }
+            if let Some(bad) = bad_backup {
+                let _ = std::fs::remove_file(bad);
+            }
+            return PipeResponse::err(match crate::i18n::locale() {
+                crate::i18n::Locale::En => format!("Could not save settings: {e}"),
+                crate::i18n::Locale::ZhCn => format!("无法保存设置：{e}"),
+                crate::i18n::Locale::Tr => format!("Ayarlar kaydedilemedi: {e}"),
+            });
         }
         foreground::set_delay(new.switch_delay_ms);
         self.alerter = BatteryAlerter::new(&new.battery.thresholds);
+        if new.language != self.cfg.language {
+            crate::i18n::set_global_locale(new.language.resolve());
+        }
+        let (reset_active, eval_mouse) =
+            should_reevaluate_mouse(&self.cfg, &new, self.active_profile.as_deref());
         self.cfg = new;
         self.config_revision = self.config_revision.wrapping_add(1);
         self.config_broken = false;
-        self.applied_profile = None;
-        self.active_profile = None;
-        self.evaluate_foreground();
+        if reset_active {
+            self.applied_profile = None;
+            self.active_profile = None;
+            if !eval_mouse {
+                self.profile_pending = false;
+            }
+        }
+        if eval_mouse {
+            self.evaluate_foreground();
+        }
         self.refresh_tray();
         PipeResponse::ok(serde_json::json!({
             "config": &self.cfg,
@@ -882,11 +1080,14 @@ impl Hub {
         }
         match std::process::Command::new(&self.exe).arg("--ui").spawn() {
             Ok(c) => self.settings_child = Some(c),
-            Err(e) => tray::notify(
-                self.hwnd,
-                "ApexPanel",
-                &format!("Ayar penceresi açılamadı: {e}"),
-            ),
+            Err(e) => {
+                let msg = match crate::i18n::locale() {
+                    crate::i18n::Locale::En => format!("Could not open settings window: {e}"),
+                    crate::i18n::Locale::ZhCn => format!("无法打开设置窗口：{e}"),
+                    crate::i18n::Locale::Tr => format!("Ayar penceresi açılamadı: {e}"),
+                };
+                tray::notify(self.hwnd, "ApexPanel", &msg);
+            }
         }
     }
 
@@ -905,14 +1106,45 @@ impl Hub {
                 if self.exe.as_os_str().is_empty() {
                     tray::notify(
                         self.hwnd,
-                        "Açılışta başlatma ayarlanamadı",
-                        "Uygulama yolu bulunamadı.",
+                        crate::i18n::pick(
+                            "Could not update startup",
+                            "无法更新开机启动",
+                            "Açılışta başlatma ayarlanamadı",
+                        ),
+                        crate::i18n::pick(
+                            "Executable path could not be determined.",
+                            "未找到当前程序路径。",
+                            "Uygulama yolu bulunamadı.",
+                        ),
                     );
                 } else if let Err(e) = autostart::set(want, &self.exe) {
-                    tray::notify(self.hwnd, "Açılışta başlatma ayarlanamadı", &e.to_string());
+                    tray::notify(
+                        self.hwnd,
+                        crate::i18n::pick(
+                            "Could not update startup",
+                            "无法更新开机启动",
+                            "Açılışta başlatma ayarlanamadı",
+                        ),
+                        &e.to_string(),
+                    );
                 } else {
+                    let prev = self.cfg.autostart;
                     self.cfg.autostart = want;
-                    self.save_config();
+                    if !self.config_broken {
+                        if let Err(e) = self.cfg.save(&self.cfg_path) {
+                            self.cfg.autostart = prev;
+                            let _ = autostart::set(prev, &self.exe);
+                            tray::notify(
+                                self.hwnd,
+                                crate::i18n::pick(
+                                    "Could not save settings",
+                                    "无法保存设置",
+                                    "Ayarlar kaydedilemedi",
+                                ),
+                                &e.to_string(),
+                            );
+                        }
+                    }
                 }
             }
             tray::MenuChoice::Exit => {
@@ -1139,6 +1371,7 @@ pub fn run(
     cfg_path: PathBuf,
     outcome: LoadOutcome,
     exe: PathBuf,
+    open_ui_on_ready: bool,
     start_worker: impl FnOnce(EventSink) -> Option<Sender<DeviceCmd>>,
 ) {
     let class = wide("ApexPanelHub");
@@ -1182,23 +1415,46 @@ pub fn run(
         return;
     }
 
+    crate::i18n::set_global_locale(cfg.language.resolve());
     let (tx, rx) = mpsc::channel();
     let (config_broken, mut pending_notice) = match &outcome {
         LoadOutcome::Missing => (false, None),
         LoadOutcome::Broken(_) => (
             true,
             Some((
-                "Ayar dosyası bozuk".to_string(),
-                "Varsayılan ayarlar kullanılıyor; dosya değiştirilmedi.".to_string(),
+                crate::i18n::pick("Settings file corrupted", "配置文件已损坏", "Ayar dosyası bozuk")
+                    .to_string(),
+                crate::i18n::pick(
+                    "Using default settings; your file was not overwritten.",
+                    "已使用默认设置运行，原文件未被覆盖。",
+                    "Varsayılan ayarlar kullanılıyor; dosya değiştirilmedi.",
+                )
+                .to_string(),
             )),
         ),
         LoadOutcome::Loaded(w) if w.is_empty() => (false, None),
         LoadOutcome::Loaded(w) => {
             let mut text = w[0].clone();
             if w.len() > 1 {
-                text.push_str(&format!(" (+{} düzeltme daha)", w.len() - 1));
+                let more = w.len() - 1;
+                match crate::i18n::locale() {
+                    crate::i18n::Locale::En => text.push_str(&format!(" (+{more} more fixes)")),
+                    crate::i18n::Locale::ZhCn => text.push_str(&format!("（另有 {more} 项自动修正）")),
+                    crate::i18n::Locale::Tr => text.push_str(&format!(" (+{more} düzeltme daha)")),
+                }
             }
-            (false, Some(("Ayar dosyası düzeltildi".to_string(), text)))
+            (
+                false,
+                Some((
+                    crate::i18n::pick(
+                        "Settings file sanitized",
+                        "配置文件已自动修正",
+                        "Ayar dosyası düzeltildi",
+                    )
+                    .to_string(),
+                    text,
+                )),
+            )
         }
     };
 
@@ -1263,6 +1519,9 @@ pub fn run(
     state.device_tx = start_worker(sink);
     state.try_add_tray();
     state.evaluate_foreground();
+    if open_ui_on_ready && pipe_server.is_some() {
+        state.open_settings();
+    }
 
     let raw = Box::into_raw(Box::new(RefCell::new(state)));
     // SAFETY: raw geçerli bir RefCell<Hub>'dır; döngü bitip USERDATA sıfırlanana dek serbest
@@ -1403,6 +1662,71 @@ mod tests {
         let mut off = Config::default();
         keep_hub_owned(&mut off, &Config::default());
         assert!(!off.wired_write);
+
+        // Arayüz boş profil listesiyle yerel ayar kaydederken arka planda FirstProfile gelmişse ezilmez.
+        let imported = Config {
+            profiles: vec![crate::config::Profile::default()],
+            ..Config::default()
+        };
+        let mut ui_empty = Config {
+            autostart: false,
+            ..Config::default()
+        };
+        keep_hub_owned(&mut ui_empty, &imported);
+        assert_eq!(ui_empty.profiles.len(), 1);
+        assert!(!ui_empty.autostart);
+    }
+
+    #[test]
+    fn local_only_config_saves_do_not_trigger_mouse_reevaluation() {
+        let base = Config {
+            profiles: vec![crate::config::Profile::default()],
+            ..Config::default()
+        };
+        let mut local_edit = base.clone();
+        local_edit.autostart = !base.autostart;
+        local_edit.battery.notify = false;
+        local_edit.osd.duration_ms = 2500;
+        local_edit.switch_delay_ms = 1500;
+        local_edit.screen.clock_sync = false;
+        assert_eq!(
+            should_reevaluate_mouse(&base, &local_edit, Some("Varsayılan")),
+            (false, false)
+        );
+
+        let mut dpi_edit = base.clone();
+        dpi_edit.profiles[0].report_rate_hz = 2000;
+        assert_eq!(
+            should_reevaluate_mouse(&base, &dpi_edit, Some("Varsayılan")),
+            (true, true)
+        );
+
+        let mut pin_edit = base.clone();
+        pin_edit.pinned_profile = Some("Varsayılan".into());
+        assert_eq!(
+            should_reevaluate_mouse(&base, &pin_edit, Some("Varsayılan")),
+            (false, true)
+        );
+
+        // Kayıt defteri yazımı başarısız olursa `new.autostart` geri alınır, `autostart_silent` korunur.
+        let mut mem_run = autostart::fake::MemoryRun {
+            value: None,
+            fail_writes: true,
+        };
+        let mut want_on = Config {
+            autostart: true,
+            autostart_silent: false,
+            ..Config::default()
+        };
+        let warn = sync_autostart_with_rollback(
+            &mut mem_run,
+            false,
+            &mut want_on,
+            std::path::Path::new(r"C:\Program Files\Apex Panel\apexpanel.exe"),
+        );
+        assert!(warn.is_some());
+        assert!(!want_on.autostart, "başarısız Run yazımında autostart geri alınmalı");
+        assert!(!want_on.autostart_silent, "sessiz başlatma tercihi korunmalı");
     }
 
     #[test]

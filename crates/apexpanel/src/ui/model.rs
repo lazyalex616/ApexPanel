@@ -3,10 +3,9 @@
 
 use crate::config::{Config, GameBinding, OsdPosition, Profile, ScreenCfg, MAX_STAGES};
 use crate::logic::screen_policy::MIN_AUTO_MINUTES;
+pub(super) use apex_proto::{enabled_stage_count, round_dpi, DPI_MAX, DPI_MIN};
 use apex_screen::{Design, Widget, WidgetKind};
 
-pub(super) const DPI_MIN: u32 = 50;
-pub(super) const DPI_MAX: u32 = 42000;
 const NEW_STAGE_STEP: u32 = 400;
 /// Pil eşiği sayısı üst sınırı.
 pub const MAX_THRESHOLDS: usize = 4;
@@ -39,14 +38,27 @@ impl EditState {
         }
     }
 
+    /// Kayıt uçuşundayken arka planın içe aktardığı ilk profili yerel boş duruma kopyalar.
+    fn adopt_concurrent_profiles(&mut self, returned: &Config) {
+        if self.cfg.profiles.is_empty() && !returned.profiles.is_empty() {
+            self.cfg.profiles = returned.profiles.clone();
+            self.cfg.default_profile = returned.default_profile.clone();
+            if self.cfg.pinned_profile.is_none() {
+                self.cfg.pinned_profile = returned.pinned_profile.clone();
+            }
+            self.selected = default_selection(&self.cfg);
+        }
+    }
+
     /// `set_config` cevabı (seçim mümkünse korunur): gönderilen kopya hâlâ yereldekiyle aynıysa hub'ın döndürdüğü (doğrulanmış)
     /// config yerine geçer; kullanıcı bu arada düzenlemişse düzenleme korunur, `dirty` kalır.
     pub fn apply_saved(&mut self, sent: &Config, returned: Config) {
         if self.cfg == *sent {
             self.reload(returned);
         } else {
+            self.adopt_concurrent_profiles(&returned);
             self.saved = returned;
-            self.dirty = true;
+            self.dirty = self.cfg != self.saved;
         }
     }
 
@@ -70,6 +82,7 @@ impl EditState {
         if unchanged {
             self.reload(returned);
         } else {
+            self.adopt_concurrent_profiles(&returned);
             self.cfg.backup_path = returned.backup_path.clone();
             self.cfg.screen = returned.screen.clone();
             self.saved = returned;
@@ -163,6 +176,21 @@ impl EditState {
 
     pub fn profile_names(&self) -> Vec<String> {
         self.cfg.profiles.iter().map(|p| p.name.clone()).collect()
+    }
+
+    /// Hiç profil yokken fareden okunan ilk profili varsayılan profil olarak ekler ve seçer.
+    pub fn import_first_profile(&mut self, mut p: Profile) -> String {
+        let name = if self.cfg.default_profile.trim().is_empty() {
+            "Varsayılan".to_string()
+        } else {
+            self.cfg.default_profile.clone()
+        };
+        self.cfg.default_profile = name.clone();
+        p.name = name.clone();
+        self.cfg.profiles.push(p);
+        self.selected = name.clone();
+        self.dirty = true;
+        name
     }
 
     /// Yeni profil açar (`from` verilirse kopyası), seçer ve `dirty` işaretler.
@@ -259,10 +287,26 @@ impl EditState {
         }
     }
 
-    /// Windows açılışında başlatmayı açar/kapatır; değişiklik varsa `dirty` işaretler.
+    /// Windows açılışında başlatmayı açar/kapatır (`autostart_silent` korunur); değişiklik varsa `dirty` işaretler.
     pub fn set_autostart(&mut self, autostart: bool) {
         if self.cfg.autostart != autostart {
             self.cfg.autostart = autostart;
+            self.dirty = true;
+        }
+    }
+
+    /// Sessiz başlatmayı açar/kapatır; değişiklik varsa `dirty` işaretler.
+    pub fn set_autostart_silent(&mut self, silent: bool) {
+        if self.cfg.autostart_silent != silent {
+            self.cfg.autostart_silent = silent;
+            self.dirty = true;
+        }
+    }
+
+    /// Arayüz dilini değiştirir; değişiklik varsa `dirty` işaretler.
+    pub fn set_language(&mut self, language: crate::i18n::LanguagePref) {
+        if self.cfg.language != language {
+            self.cfg.language = language;
             self.dirty = true;
         }
     }
@@ -541,6 +585,7 @@ impl EditState {
         if current {
             self.cfg.screen = returned.screen.clone();
         }
+        self.adopt_concurrent_profiles(&returned);
         self.cfg.backup_path = returned.backup_path.clone();
         self.saved = returned;
         self.dirty = self.cfg != self.saved;
@@ -574,6 +619,7 @@ fn valid_name(cfg: &Config, name: &str, except: Option<&str>) -> Result<String, 
 /// uyku süresi farenin değerinde kalır).
 pub fn create_profile(cfg: &mut Config, name: &str, from: Option<&str>) -> Result<(), String> {
     let name = valid_name(cfg, name, None)?;
+    let first = cfg.profiles.is_empty();
     let mut p = match from {
         Some(f) => cfg
             .profile(f)
@@ -585,8 +631,11 @@ pub fn create_profile(cfg: &mut Config, name: &str, from: Option<&str>) -> Resul
             ..Profile::default()
         },
     };
-    p.name = name;
+    p.name = name.clone();
     cfg.profiles.push(p);
+    if first {
+        cfg.default_profile = name;
+    }
     Ok(())
 }
 
@@ -704,20 +753,18 @@ pub fn set_osd_duration(cfg: &mut Config, ms: u32) {
 /// Yedek etiketi: `backup-YYYYMMDD-HHMMSS.json` adlı dosyada "14 Ara 2026, 21:07" gibi tarih,
 /// diğer adlarda (veya geçersiz ayda) yalnızca dosya adı; yedek yoksa "Henüz yedek alınmadı".
 pub fn backup_label(path: Option<&str>) -> String {
-    const MONTHS: [&str; 12] = [
-        "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
-    ];
     let Some(path) = path.map(str::trim).filter(|p| !p.is_empty()) else {
-        return "Henüz yedek alınmadı".into();
+        return crate::i18n::pick("No backup yet", "尚未创建备份", "Henüz yedek alınmadı").into();
     };
     let name = file_name(path);
     match backup_stamp(name).and_then(|(year, month, day, hour, minute)| {
-        let month_name = month
-            .checked_sub(1)
-            .and_then(|i| MONTHS.get(i as usize).copied())?;
-        Some(format!(
-            "{day:02} {month_name} {year:04}, {hour:02}:{minute:02}"
-        ))
+        crate::i18n::format_backup_timestamp(
+            year as u16,
+            month as u8,
+            day as u8,
+            hour as u8,
+            minute as u8,
+        )
     }) {
         Some(formatted) => formatted,
         None => name.to_string(),
@@ -753,24 +800,87 @@ fn default_selection(cfg: &Config) -> String {
     }
 }
 
-/// Sona yeni kademe ekler: son kademe + 400, 42000'e kırpılır (en fazla 8 kademe).
+/// Yeni ya da kapalı (`0`) bir fiziksel yuva için makul başlangıç DPI değeri.
+fn next_stage_dpi(stages: &[u32]) -> u32 {
+    let last = stages.iter().rev().copied().find(|&v| v != 0).unwrap_or(400);
+    round_dpi(last.saturating_add(NEW_STAGE_STEP))
+}
+
+/// Etkin kademe kapalıysa en yakın açık fiziksel yuvaya çeker.
+fn rehome_active_stage(stages: &[u32], preferred_from: usize) -> u8 {
+    stages
+        .iter()
+        .enumerate()
+        .skip(preferred_from)
+        .find(|(_, &v)| v != 0)
+        .or_else(|| {
+            stages[..preferred_from.min(stages.len())]
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, &v)| v != 0)
+        })
+        .map(|(idx, _)| idx as u8)
+        .unwrap_or(0)
+}
+
+/// Yeni kademe ekler: seyrek 8 yuvalı tabloda ilk uygun `0` boşluğunu açar; bitişik kısa listede
+/// sona ekler (en fazla 8 etkin kademe).
 pub fn add_stage(p: &mut Profile) -> Result<(), String> {
-    if p.dpi_stages.len() >= MAX_STAGES {
+    if enabled_stage_count(&p.dpi_stages) >= MAX_STAGES {
         return Err(format!("En fazla {MAX_STAGES} DPI kademesi olabilir"));
     }
-    let last = p.dpi_stages.last().copied().unwrap_or(800);
-    p.dpi_stages.push(round_dpi(last + NEW_STAGE_STEP));
+    let last_enabled_val = p.dpi_stages.iter().rev().copied().find(|&v| v != 0).unwrap_or(800);
+    let next_val = round_dpi(last_enabled_val + NEW_STAGE_STEP);
+    if p.dpi_stages.len() < MAX_STAGES {
+        p.dpi_stages.push(next_val);
+        return Ok(());
+    }
+    let after_last = p
+        .dpi_stages
+        .iter()
+        .rposition(|&v| v != 0)
+        .and_then(|last_idx| {
+            p.dpi_stages
+                .iter()
+                .enumerate()
+                .skip(last_idx + 1)
+                .find(|(_, &v)| v == 0)
+                .map(|(i, _)| i)
+        });
+    let slot = after_last
+        .or_else(|| p.dpi_stages.iter().position(|&v| v == 0))
+        .ok_or_else(|| format!("En fazla {MAX_STAGES} DPI kademesi olabilir"))?;
+    p.dpi_stages[slot] = next_val;
     Ok(())
 }
 
-/// `i`. kademeyi siler (en az 1 kademe kalır); etkin kademe geçerli kalır: silinen etkinden
-/// önceyse bir azalır, sondaysa son kademeye çekilir.
+/// Kapalı (`0`) bir fiziksel yuvayı yeniden etkinleştirir.
+pub fn enable_stage(p: &mut Profile, i: usize) {
+    let fill = next_stage_dpi(&p.dpi_stages);
+    if let Some(slot) = p.dpi_stages.get_mut(i) {
+        if *slot == 0 {
+            *slot = fill;
+        }
+    }
+}
+
+/// `i`. kademeyi siler ya da seyrek fiziksel yuva tablosunda `0` yaparak kapatır (en az 1 etkin
+/// kademe kalır); öteki fiziksel yuvaların sırası kaymaz, etkin kademe açık bir yuvada kalır.
 pub fn remove_stage(p: &mut Profile, i: usize) -> Result<(), String> {
-    if i >= p.dpi_stages.len() {
+    if i >= p.dpi_stages.len() || p.dpi_stages[i] == 0 {
         return Err("Böyle bir kademe yok".into());
     }
-    if p.dpi_stages.len() <= 1 {
+    if enabled_stage_count(&p.dpi_stages) <= 1 {
         return Err("En az bir DPI kademesi kalmalı".into());
+    }
+    if p.dpi_stages.contains(&0) {
+        p.dpi_stages[i] = 0;
+        let active = usize::from(p.active_stage);
+        if active >= p.dpi_stages.len() || p.dpi_stages[active] == 0 {
+            p.active_stage = rehome_active_stage(&p.dpi_stages, i);
+        }
+        return Ok(());
     }
     p.dpi_stages.remove(i);
     let active = usize::from(p.active_stage);
@@ -784,10 +894,6 @@ pub fn set_stage(p: &mut Profile, i: usize, dpi: u32) {
     if let Some(s) = p.dpi_stages.get_mut(i) {
         *s = round_dpi(dpi);
     }
-}
-
-pub(super) fn round_dpi(v: u32) -> u32 {
-    ((v.saturating_add(24) / 50) * 50).clamp(DPI_MIN, DPI_MAX)
 }
 
 /// Sayı kutusuna (`SpinBox`) yazılan ham metni doğrular: yalnızca `[min, max]` aralığındaki
@@ -923,6 +1029,24 @@ mod tests {
         assert_eq!(p.dpi_stages[0], 50);
         set_stage(&mut p, 9, 800);
         assert_eq!(p.dpi_stages.len(), 2);
+    }
+
+    #[test]
+    fn sparse_stages_preserve_physical_indices_without_shifting() {
+        let mut p = prof(&[0, 800, 1000, 0, 0, 0, 0, 0], 2);
+        // Yuva 1 kapatılınca yuva 2 dizin 2'de kalır, kaymaz.
+        remove_stage(&mut p, 1).unwrap();
+        assert_eq!(p.dpi_stages, vec![0, 0, 1000, 0, 0, 0, 0, 0]);
+        assert_eq!(p.active_stage, 2);
+        // Son etkin yuva kapatılamaz.
+        assert!(remove_stage(&mut p, 2).is_err());
+        // Yeni kademe eklemek ilk uygun boşluğu doldurur; 0 girilmesi asla sessiz kapatmaz.
+        add_stage(&mut p).unwrap();
+        assert_eq!(p.dpi_stages, vec![0, 0, 1000, 1400, 0, 0, 0, 0]);
+        set_stage(&mut p, 2, 0);
+        assert_eq!(p.dpi_stages[2], 50);
+        enable_stage(&mut p, 0);
+        assert!(p.dpi_stages[0] >= 50);
     }
 
     #[test]
@@ -1130,6 +1254,32 @@ mod tests {
         s2.set_switch_delay(5);
         assert_eq!(s2.cfg.switch_delay_ms, 300);
         assert!(s2.dirty);
+    }
+
+    #[test]
+    fn empty_config_first_profile_creation_and_concurrent_hub_import() {
+        let mut st = EditState::new(Config::default());
+        assert!(st.cfg.profiles.is_empty());
+        st.create_profile("Günlük", None).unwrap();
+        assert_eq!(st.cfg.default_profile, "Günlük");
+        assert_eq!(st.selected, "Günlük");
+
+        let mut empty = EditState::new(Config::default());
+        empty.set_battery_notify(false);
+        let sent = empty.auto_save_config().unwrap();
+        empty.set_osd_duration(2500);
+        let mut returned = sent.clone();
+        returned.profiles.push(Profile {
+            name: "Varsayılan".into(),
+            dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+            active_stage: 2,
+            ..Profile::default()
+        });
+        empty.apply_auto_saved(&sent, returned);
+        assert_eq!(empty.cfg.profiles.len(), 1);
+        assert_eq!(empty.selected, "Varsayılan");
+        assert_eq!(empty.cfg.osd.duration_ms, 2500);
+        assert!(empty.dirty);
     }
 
     #[test]
