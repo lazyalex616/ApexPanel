@@ -1,10 +1,25 @@
 //! Orijinal AJAZZ sürücüsünün çalışıp çalışmadığını algılar (ToolHelp32 süreç listesi).
 
-/// Süreç adı orijinal sürücüye ait mi? `AJAZZ Driver` ile başlar (gerçek ad
-/// `AJAZZ Driver（R）.exe`, tam genişlikli parantez) ya da `iot_driver` ile başlayıp `.exe` ile biter
-/// (gerçek ad `iot_driver_v193.exe`, sürüme göre sonek değişir); büyük/küçük harf önemsiz.
+/// Names that warrant yielding the device. This is deliberately broader than
+/// the list eligible for user-requested legacy helper cleanup.
 pub fn is_original_driver_name(name: &str) -> bool {
-    is_original_ui_name(name) || is_helper_name(name)
+    blocks_cleanup(name) || is_helper_name(name)
+}
+
+// AJAZZ 3.2.17 can leave shared services running after its UI exits. A name
+// alone cannot establish ownership, so none of these are cleanup targets.
+fn blocks_cleanup(name: &str) -> bool {
+    is_original_ui_name(name)
+        || [
+            "iot_manager_rs.exe",
+            "common_hid_rs.exe",
+            "rhythm_service.exe",
+            "screen_capture_service.exe",
+            "system_info_hid_rs.exe",
+            "keyboard_monitor_service.exe",
+        ]
+        .iter()
+        .any(|shared| name.eq_ignore_ascii_case(shared))
 }
 
 /// Orijinal yazılımın arayüzü (`AJAZZ Driver…`).
@@ -23,37 +38,54 @@ pub fn original_driver_running() -> bool {
     any_process(is_original_driver_name)
 }
 
-/// Yalnızca arka plan süreci mi açık kalmış (arayüz yok)? Süreç listesi alınamazsa `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverState {
+    Clear,
+    LegacyOnly,
+    Blocked,
+}
+
+/// Derive both the conflict and the cleanup affordance from one snapshot.
+pub fn driver_state() -> DriverState {
+    classify_snapshot(process_list().as_deref())
+}
+
+fn classify_snapshot(processes: Option<&[(String, u32)]>) -> DriverState {
+    match processes.and_then(|list| helper_targets(list).ok()) {
+        None => DriverState::Blocked,
+        Some(pids) if pids.is_empty() => DriverState::Clear,
+        Some(_) => DriverState::LegacyOnly,
+    }
+}
+
 pub fn leftover_helper_only() -> bool {
-    helper_only(process_list().as_deref())
+    driver_state() == DriverState::LegacyOnly
 }
 
-fn helper_only(processes: Option<&[(String, u32)]>) -> bool {
-    processes.is_some_and(|p| helper_targets(p).is_ok_and(|t| !t.is_empty()))
-}
-
-/// Tek taramada tüm süreçler (exe adı, kimlik); liste alınamazsa `None`.
+/// Keep only matching processes from a single snapshot. Fail closed on scan errors.
 fn process_list() -> Option<Vec<(String, u32)>> {
-    let processes = std::cell::RefCell::new(Vec::new());
+    let mut processes = Vec::new();
     scan(|name, pid| {
-        processes.borrow_mut().push((name.to_string(), pid));
+        if is_original_driver_name(name) {
+            processes.push((name.to_string(), pid));
+        }
         false
     })?;
-    Some(processes.into_inner())
+    Some(processes)
 }
 
 /// `terminate_helpers` hatası.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillError {
-    /// Orijinal arayüz çalışıyor: hiçbir süreç sonlandırılmaz.
+    /// The UI or a shared service is running. Leave all processes alone.
     UiRunning,
     /// Süreç listesi alınamadı ya da sonlandırma reddedildi.
     Failed,
 }
 
-/// Sonlandırılacak süreç kimlikleri: arayüz açıksa hiçbiri, değilse yalnızca `iot_driver*.exe`.
+/// Only legacy helpers can be selected, and only in the absence of other blockers.
 fn helper_targets(processes: &[(String, u32)]) -> Result<Vec<u32>, KillError> {
-    if processes.iter().any(|(n, _)| is_original_ui_name(n)) {
+    if processes.iter().any(|(n, _)| blocks_cleanup(n)) {
         return Err(KillError::UiRunning);
     }
     Ok(processes
@@ -121,7 +153,7 @@ pub fn any_process(pred: impl Fn(&str) -> bool) -> bool {
 
 /// Süreçleri (exe adı, kimlik) `visit` `true` dönene dek gezer; liste alınamazsa `None`.
 #[cfg(windows)]
-fn scan(visit: impl Fn(&str, u32) -> bool) -> Option<bool> {
+fn scan(mut visit: impl FnMut(&str, u32) -> bool) -> Option<bool> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -161,7 +193,7 @@ fn scan(visit: impl Fn(&str, u32) -> bool) -> Option<bool> {
 }
 
 #[cfg(not(windows))]
-fn scan(_visit: impl Fn(&str, u32) -> bool) -> Option<bool> {
+fn scan(_visit: impl FnMut(&str, u32) -> bool) -> Option<bool> {
     Some(false)
 }
 
@@ -206,14 +238,36 @@ mod tests {
     }
 
     #[test]
-    fn helper_only_needs_readable_list_without_ui() {
-        let p = |n: &str, pid| (n.to_string(), pid);
-        let mut list = vec![p("iot_driver_v193.exe", 2)];
-        assert!(helper_only(Some(&list)));
-        assert!(!helper_only(Some(&[])));
-        assert!(!helper_only(None));
-        list.push(p("AJAZZ Driver（R）.exe", 3));
-        assert!(!helper_only(Some(&list)));
+    fn snapshot_distinguishes_a_legacy_leftover_from_scan_failure() {
+        assert_eq!(classify_snapshot(None), DriverState::Blocked);
+        assert_eq!(classify_snapshot(Some(&[])), DriverState::Clear);
+        let mut list = vec![("iot_driver_v193.exe".into(), 1)];
+        assert_eq!(classify_snapshot(Some(&list)), DriverState::LegacyOnly);
+        list.push(("AJAZZ Driver (R).exe".into(), 2));
+        assert_eq!(classify_snapshot(Some(&list)), DriverState::Blocked);
+    }
+
+    #[test]
+    fn shared_services_are_conflicts_even_without_the_ui_and_never_cleanup_targets() {
+        for name in [
+            "IOT_MANAGER_RS.EXE",
+            "common_hid_rs.exe",
+            "Rhythm_Service.exe",
+            "screen_capture_service.exe",
+            "system_info_hid_rs.exe",
+            "keyboard_monitor_service.exe",
+        ] {
+            assert!(is_original_driver_name(name));
+            assert!(!is_helper_name(name));
+            assert!(!is_original_driver_name(&format!("{name}.bak")));
+            assert!(!is_original_driver_name(&format!("other_{name}")));
+            let mut list = vec![(name.to_owned(), 7)];
+            assert_eq!(classify_snapshot(Some(&list)), DriverState::Blocked);
+            assert_eq!(helper_targets(&list), Err(KillError::UiRunning));
+            list.push(("iot_driver_v193.exe".into(), 8));
+            assert_eq!(classify_snapshot(Some(&list)), DriverState::Blocked);
+            assert_eq!(helper_targets(&list), Err(KillError::UiRunning));
+        }
     }
 
     #[cfg(windows)]
