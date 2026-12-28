@@ -329,6 +329,26 @@ impl Hub {
         }
     }
 
+    fn pin(&mut self, name: Option<String>) -> Result<bool, String> {
+        if self.config_broken {
+            return Err("Ayar dosyası bozuk; profil sabitlenemedi.".into());
+        }
+        let changed = self.cfg.save_pin(&self.cfg_path, name)?;
+        if changed {
+            self.config_revision = self.config_revision.wrapping_add(1);
+        }
+        self.evaluate_foreground();
+        Ok(changed)
+    }
+
+    fn pin_from_tray(&mut self, name: Option<String>) {
+        if let Err(e) = self.pin(name) {
+            if !self.hwnd.is_null() {
+                tray::notify(self.hwnd, "ApexPanel", &e);
+            }
+        }
+    }
+
     /// Öne gelen pencereye göre profili seçer; etkinden farklıysa işçiye iletir.
     fn evaluate_foreground(&mut self) {
         let exe = foreground::foreground_exe();
@@ -572,20 +592,12 @@ impl Hub {
                     PipeResponse::ok_empty()
                 }
             }
-            PipeRequest::Pin { name } => match name {
-                Some(n) if self.cfg.profile(&n).is_none() => {
-                    PipeResponse::err(format!("Profil bulunamadı: {n}"))
-                }
-                name => {
-                    if self.cfg.pinned_profile != name {
-                        self.cfg.pinned_profile = name;
-                        self.save_config();
-                    }
-                    self.evaluate_foreground();
-                    PipeResponse::ok(serde_json::json!({
-                        "config_revision": self.config_revision
-                    }))
-                }
+            PipeRequest::Pin { name } => match self.pin(name) {
+                Ok(changed) => PipeResponse::ok(serde_json::json!({
+                    "changed": changed,
+                    "config_revision": self.config_revision,
+                })),
+                Err(e) => PipeResponse::err(e),
             },
             PipeRequest::KillHelper => match guard::terminate_helpers() {
                 Ok(()) => {
@@ -758,23 +770,11 @@ impl Hub {
             tray::MenuChoice::Settings => self.open_settings(),
             tray::MenuChoice::Profile(i) => {
                 // Menü açıkken ayarlar değişmiş olabilir: seçim, menünün ad listesinden çözülür.
-                let name = names.get(i).filter(|n| self.cfg.profile(n).is_some());
-                if let Some(name) = name {
-                    let next = Some(name.clone());
-                    if self.cfg.pinned_profile != next {
-                        self.cfg.pinned_profile = next;
-                        self.save_config();
-                    }
-                    self.evaluate_foreground();
+                if let Some(name) = names.get(i) {
+                    self.pin_from_tray(Some(name.clone()));
                 }
             }
-            tray::MenuChoice::Auto => {
-                if self.cfg.pinned_profile.is_some() {
-                    self.cfg.pinned_profile = None;
-                    self.save_config();
-                }
-                self.evaluate_foreground();
-            }
+            tray::MenuChoice::Auto => self.pin_from_tray(None),
             tray::MenuChoice::Autostart => {
                 let want = !self.cfg.autostart;
                 if self.exe.as_os_str().is_empty() {
