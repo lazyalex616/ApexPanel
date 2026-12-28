@@ -384,7 +384,8 @@ export component Segmented {
     accessible-role: combobox;
     accessible-enabled: root.enabled;
     accessible-label: root.label;
-    accessible-value: root.current-index < 0 ? "" : root.model[root.current-index];
+    accessible-value: root.current-index >= 0 && root.current-index < root.model.length
+        ? root.model[root.current-index] : "";
 
     function select(i: int) {
         if (root.enabled && i >= 0 && i < root.model.length && i != root.current-index) {
@@ -438,7 +439,7 @@ export component Segmented {
         enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == Key.LeftArrow) {
-                root.select(root.current-index - 1);
+                root.select(root.current-index < 0 ? root.model.length - 1 : root.current-index - 1);
                 return accept;
             }
             if (event.text == Key.RightArrow) {
