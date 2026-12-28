@@ -78,6 +78,15 @@ fn open_dialog(sh: &Rc<Shell>, mode: i32) {
         }
         return;
     };
+    let raw_names: Vec<String> = sh
+        .state
+        .borrow()
+        .cfg
+        .profiles
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
+    let shown = crate::i18n::display_profile_name(&sel, &raw_names);
     match mode {
         DIALOG_NEW => set_dialog(
             &win,
@@ -92,27 +101,27 @@ fn open_dialog(sh: &Rc<Shell>, mode: i32) {
         DIALOG_COPY => {
             let (title, suggested) = match locale() {
                 Locale::En => (
-                    format!("Name for copy of \"{sel}\":"),
-                    truncate_name(format!("{sel} copy")),
+                    format!("Name for copy of \"{shown}\":"),
+                    truncate_name(format!("{shown} copy")),
                 ),
                 Locale::ZhCn => (
-                    format!("“{sel}”副本的名称："),
-                    truncate_name(format!("{sel} 副本")),
+                    format!("“{shown}”副本的名称："),
+                    truncate_name(format!("{shown} 副本")),
                 ),
                 Locale::Tr => (
-                    format!("\"{sel}\" profilinin kopyası için ad:"),
-                    truncate_name(format!("{sel} kopya")),
+                    format!("\"{shown}\" profilinin kopyası için ad:"),
+                    truncate_name(format!("{shown} kopya")),
                 ),
             };
             set_dialog(&win, mode, &title, &suggested);
         }
         DIALOG_RENAME => {
             let title = match locale() {
-                Locale::En => format!("New name for \"{sel}\":"),
-                Locale::ZhCn => format!("“{sel}”的新名称："),
-                Locale::Tr => format!("\"{sel}\" profilinin yeni adı:"),
+                Locale::En => format!("New name for \"{shown}\":"),
+                Locale::ZhCn => format!("“{shown}”的新名称："),
+                Locale::Tr => format!("\"{shown}\" profilinin yeni adı:"),
             };
-            set_dialog(&win, mode, &title, &sel);
+            set_dialog(&win, mode, &title, shown);
         }
         DIALOG_DELETE => {
             let n = sh
@@ -125,17 +134,17 @@ fn open_dialog(sh: &Rc<Shell>, mode: i32) {
                 .count();
             let t = match locale() {
                 Locale::En if n > 0 => {
-                    format!("Delete profile \"{sel}\"? {n} bound game(s) will also be removed.")
+                    format!("Delete profile \"{shown}\"? {n} bound game(s) will also be removed.")
                 }
-                Locale::En => format!("Delete profile \"{sel}\"?"),
+                Locale::En => format!("Delete profile \"{shown}\"?"),
                 Locale::ZhCn if n > 0 => {
-                    format!("确定删除配置“{sel}”？关联的 {n} 个程序绑定也将一并移除。")
+                    format!("确定删除配置“{shown}”？关联的 {n} 个程序绑定也将一并移除。")
                 }
-                Locale::ZhCn => format!("确定删除配置“{sel}”？"),
+                Locale::ZhCn => format!("确定删除配置“{shown}”？"),
                 Locale::Tr if n > 0 => {
-                    format!("\"{sel}\" profili silinsin mi? Ona bağlı {n} oyun bağı da silinir.")
+                    format!("\"{shown}\" profili silinsin mi? Ona bağlı {n} oyun bağı da silinir.")
                 }
-                Locale::Tr => format!("\"{sel}\" profili silinsin mi?"),
+                Locale::Tr => format!("\"{shown}\" profili silinsin mi?"),
             };
             set_dialog(&win, mode, &t, "");
         }
@@ -270,10 +279,16 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
     let s = sh.clone();
     g.on_export_clicked(move || {
         s.commit_pending_spin();
-        let Some(prof) = s.state.borrow().profile().cloned() else {
-            return;
+        let (prof, shown_name) = {
+            let st = s.state.borrow();
+            let Some(prof) = st.profile().cloned() else {
+                return;
+            };
+            let raw_names: Vec<String> = st.cfg.profiles.iter().map(|p| p.name.clone()).collect();
+            let shown = crate::i18n::display_profile_name(&prof.name, &raw_names).to_string();
+            (prof, shown)
         };
-        let suggested = filedlg::sanitize_suggested_filename(&prof.name, "profile", "toml");
+        let suggested = filedlg::sanitize_suggested_filename(&shown_name, "profile", "toml");
         let Some(dst) = filedlg::save_toml(filedlg::active_window(), &suggested) else {
             return;
         };
@@ -281,13 +296,13 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
             Ok(()) => {
                 let msg = match crate::i18n::locale() {
                     crate::i18n::Locale::En => {
-                        format!("Exported profile \"{}\" to {dst}", prof.name)
+                        format!("Exported profile \"{shown_name}\" to {dst}")
                     }
                     crate::i18n::Locale::ZhCn => {
-                        format!("已将配置“{}”导出至 {dst}", prof.name)
+                        format!("已将配置“{shown_name}”导出至 {dst}")
                     }
                     crate::i18n::Locale::Tr => {
-                        format!("\"{}\" profili dışa aktarıldı: {dst}", prof.name)
+                        format!("\"{shown_name}\" profili dışa aktarıldı: {dst}")
                     }
                 };
                 s.info(msg, false);
@@ -402,10 +417,19 @@ pub(super) fn send_pin(sh: &Rc<Shell>, name: Option<String>) {
                 sh.refresh_all();
                 match sent {
                     Some(n) => {
+                        let raw_names: Vec<String> = sh
+                            .state
+                            .borrow()
+                            .cfg
+                            .profiles
+                            .iter()
+                            .map(|p| p.name.clone())
+                            .collect();
+                        let shown = crate::i18n::display_profile_name(&n, &raw_names);
                         let msg = match crate::i18n::locale() {
-                            crate::i18n::Locale::En => format!("Pinned profile \"{n}\"."),
-                            crate::i18n::Locale::ZhCn => format!("已固定配置“{n}”。"),
-                            crate::i18n::Locale::Tr => format!("\"{n}\" profili sabitlendi."),
+                            crate::i18n::Locale::En => format!("Pinned profile \"{shown}\"."),
+                            crate::i18n::Locale::ZhCn => format!("已固定配置“{shown}”。"),
+                            crate::i18n::Locale::Tr => format!("\"{shown}\" profili sabitlendi."),
                         };
                         sh.info(msg, false);
                     }
@@ -475,14 +499,15 @@ pub fn refresh(win: &AppWindow, st: &model::EditState, active_profile: &str, loa
     let cfg = &st.cfg;
     g.set_loaded(loaded);
     g.set_ready(!cfg.profiles.is_empty());
-    let sel = cfg.profiles.iter().position(|p| p.name == st.selected);
+    let names: Vec<String> = cfg.profiles.iter().map(|p| p.name.clone()).collect();
+    let sel = names.iter().position(|n| *n == st.selected);
     let (counts, games) = game_rows(cfg, sel.map(|_| st.selected.as_str()));
 
     let rows: Vec<ProfileRow> = cfg
         .profiles
         .iter()
         .map(|p| ProfileRow {
-            name: p.name.as_str().into(),
+            name: crate::i18n::display_profile_name(&p.name, &names).into(),
             subline: subline(
                 cfg,
                 &p.name,
@@ -494,8 +519,18 @@ pub fn refresh(win: &AppWindow, st: &model::EditState, active_profile: &str, loa
         .collect();
     super::sync_model(g.get_profiles(), &rows);
 
+    let shown_sel = if st.selected.is_empty() {
+        ""
+    } else {
+        crate::i18n::display_profile_name(&st.selected, &names)
+    };
+    let shown_def = if cfg.default_profile.is_empty() {
+        ""
+    } else {
+        crate::i18n::display_profile_name(&cfg.default_profile, &names)
+    };
     g.set_selected_index(sel.map_or(-1, |i| i as i32));
-    g.set_selected_name(st.selected.as_str().into());
+    g.set_selected_name(shown_sel.into());
     g.set_selected_is_default(sel.is_some() && cfg.default_profile == st.selected);
     g.set_selected_is_pinned(
         sel.is_some() && cfg.pinned_profile.as_deref() == Some(st.selected.as_str()),
@@ -503,8 +538,8 @@ pub fn refresh(win: &AppWindow, st: &model::EditState, active_profile: &str, loa
     g.set_selected_on_mouse(
         sel.is_some() && !active_profile.is_empty() && active_profile == st.selected,
     );
-    g.set_default_name(cfg.default_profile.as_str().into());
-    g.set_default_hint(super::view::default_hint(&cfg.default_profile).into());
+    g.set_default_name(shown_def.into());
+    g.set_default_hint(super::view::default_hint(shown_def).into());
 
     super::sync_model(g.get_games(), &games);
 

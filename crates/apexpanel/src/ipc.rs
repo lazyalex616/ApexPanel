@@ -166,6 +166,9 @@ pub struct StatusData {
     /// Fareye profil yazımı kuyrukta ya da uyanmayı bekliyor mu?
     #[serde(default)]
     pub profile_pending: bool,
+    /// Son yoklamada fare cevabı okunamadı/çözülemedi (`Asleep` değil, protokol/veri hatası).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_failed: bool,
 }
 
 #[cfg(test)]

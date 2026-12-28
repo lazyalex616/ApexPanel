@@ -227,7 +227,8 @@ fn should_reevaluate_mouse(
     if new.profile(next_target).is_none() {
         // Hiçbir etkin varsayılan/sabit/oyun hedefi yoksa (ör. boş config'e profil içe aktarma)
         // donanıma kendiliğinden yazılmaz; kullanıcı "Fareye uygula" ile onaylar.
-        let active_gone = active.is_some_and(|a| new.profile(a).is_none());
+        let active_gone = active.is_some_and(|a| new.profile(a).is_none())
+            || applied.is_some_and(|a| new.profile(a).is_none());
         return (active_gone, false);
     }
     // Yalnızca seçili olmayan yeni bir profil eklendiyse/değiştiyse ve şu an donanımda doğrulanmış
@@ -239,7 +240,8 @@ fn should_reevaluate_mouse(
     {
         return (false, false);
     }
-    (profiles_changed, true)
+    let slot_changed = (old.default_profile == next_target) != (new.default_profile == next_target);
+    (profiles_changed || slot_changed, true)
 }
 
 /// Boru isteği süre içinde cevaplanmadığında dönen ileti.
@@ -310,6 +312,7 @@ fn is_warn(pct: Option<u8>, thresholds: &[u8]) -> bool {
 /// Son hata: hata olayı saklanır, profil başarıyla uygulanınca temizlenir.
 fn track_error(cur: &mut Option<String>, ev: &AppEvent) {
     match ev {
+        AppEvent::Error(m) if m.is_empty() => *cur = None,
         AppEvent::Error(m) => *cur = Some(m.clone()),
         AppEvent::ProfileApplied(_) => *cur = None,
         _ => {}
@@ -385,12 +388,15 @@ impl Hub {
 
     fn tip(&self) -> String {
         let connected = self.device.as_ref().map(|d| d.connected).unwrap_or(true);
+        let raw_names: Vec<String> = self.cfg.profiles.iter().map(|p| p.name.clone()).collect();
+        let raw_label = self.profile_label();
+        let shown_label = crate::i18n::display_profile_name(&raw_label, &raw_names);
         tray::tooltip(
             self.driver_conflict,
             self.driver_leftover,
             connected,
             self.battery,
-            &self.profile_label(),
+            shown_label,
             self.config_broken,
         )
     }
@@ -638,6 +644,12 @@ impl Hub {
                     self.battery = None;
                     self.applied_profile = None;
                 }
+                if st.mouse_awake
+                    && !st.read_failed
+                    && self.device.as_ref().is_some_and(|prev| prev.read_failed)
+                {
+                    self.last_error = None;
+                }
                 if let Some(&dpi) = st
                     .dpi_stages
                     .get(usize::from(st.active_stage))
@@ -692,6 +704,9 @@ impl Hub {
             }
             AppEvent::ProfileApplied(name) => {
                 if !self.hwnd.is_null() {
+                    let raw_names: Vec<String> =
+                        self.cfg.profiles.iter().map(|p| p.name.clone()).collect();
+                    let shown = crate::i18n::display_profile_name(&name, &raw_names);
                     let line = self.cfg.profile(&name).and_then(|p| {
                         p.dpi_stages
                             .get(usize::from(p.active_stage))
@@ -701,12 +716,12 @@ impl Hub {
                     });
                     match line {
                         Some((dpi, stages, active)) => osd::show_stages(
-                            &format!("{name}\n{dpi} DPI"),
+                            &format!("{shown}\n{dpi} DPI"),
                             stages,
                             active,
                             &self.cfg.osd,
                         ),
-                        None => osd::show(&name, None, &self.cfg.osd),
+                        None => osd::show(shown, None, &self.cfg.osd),
                     }
                 }
                 if self.profile_label() == name {
@@ -743,19 +758,30 @@ impl Hub {
                 self.save_config();
             }
             AppEvent::FirstProfile(mut p) => {
-                if self.cfg.profile(&self.cfg.default_profile).is_none() {
-                    let def = self.cfg.default_profile.clone();
-                    p.name = def.clone();
+                if self.cfg.profiles.is_empty() {
+                    let name = if self.cfg.default_profile.trim().is_empty()
+                        || crate::i18n::is_builtin_default_name(&self.cfg.default_profile)
+                    {
+                        crate::i18n::default_profile_name().to_string()
+                    } else {
+                        self.cfg.default_profile.trim().to_string()
+                    };
+                    p.name = name.clone();
+                    self.cfg.default_profile = name.clone();
                     self.cfg.profiles.insert(0, p);
-                    self.applied_profile = Some(def);
+                    self.applied_profile = Some(name.clone());
+                    self.active_profile = Some(name);
                     self.profile_pending = false;
                     self.save_config();
+                    self.refresh_tray();
                 }
             }
             AppEvent::Error(msg) => {
-                self.profile_pending = false;
-                if !self.hwnd.is_null() {
-                    tray::notify(self.hwnd, "ApexPanel", &msg);
+                if !msg.is_empty() {
+                    self.profile_pending = false;
+                    if !self.hwnd.is_null() {
+                        tray::notify(self.hwnd, "ApexPanel", &msg);
+                    }
                 }
             }
             AppEvent::Screen(ev) => match ev {
@@ -790,6 +816,7 @@ impl Hub {
             config_revision: Some(self.config_revision),
             last_error: self.last_error.clone(),
             via_receiver: self.device.as_ref().map(|d| d.screen),
+            read_failed: d.read_failed,
         }
     }
 
@@ -1261,13 +1288,21 @@ fn show_menu(hwnd: HWND) {
         return;
     }
     let snap = with_hub(hwnd, |h| {
-        let names: Vec<String> = h.cfg.profiles.iter().map(|p| p.name.clone()).collect();
-        (names, h.cfg.pinned_profile.clone(), h.cfg.autostart)
+        let raw_names: Vec<String> = h.cfg.profiles.iter().map(|p| p.name.clone()).collect();
+        let display_names: Vec<String> = raw_names
+            .iter()
+            .map(|n| crate::i18n::display_profile_name(n, &raw_names).to_string())
+            .collect();
+        (raw_names, display_names, h.cfg.pinned_profile.clone(), h.cfg.autostart)
     });
-    if let Some((names, pinned, autostart)) = snap {
+    if let Some((raw_names, display_names, pinned, autostart)) = snap {
+        let pinned_idx = pinned
+            .as_deref()
+            .and_then(|p| raw_names.iter().position(|n| n == p));
+        let pinned_display = pinned_idx.and_then(|i| display_names.get(i).map(String::as_str));
         // Ödünç bırakıldı; menü (bloklayıcı) sırasında olaylar işlenebilir.
-        if let Some(c) = tray::show_menu(hwnd, &names, pinned.as_deref(), autostart) {
-            with_hub(hwnd, |h| h.on_menu(c, &names));
+        if let Some(c) = tray::show_menu(hwnd, &display_names, pinned_display, autostart) {
+            with_hub(hwnd, |h| h.on_menu(c, &raw_names));
         }
     }
     MENU_OPEN.store(false, Ordering::Relaxed);
@@ -1787,6 +1822,157 @@ mod tests {
     }
 
     #[test]
+    fn fake_channel_empty_create_nonzero_slot_read_and_local_saves_never_clobber_hardware() {
+        use crate::ui::model::EditState;
+
+        let dir =
+            std::env::temp_dir().join(format!("apexpanel-hub-noclbr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        let (_ev_tx, ev_rx) = mpsc::channel();
+        let (dev_tx, dev_rx) = mpsc::channel();
+        let cfg = Config::default();
+        let mut hub = Hub {
+            hwnd: null_mut(),
+            alerter: BatteryAlerter::new(&cfg.battery.thresholds),
+            screen: ScreenCtl::new(dir.join("screen"), Now::read()),
+            clock: ClockCtl::default(),
+            config_revision: 1,
+            cfg,
+            cfg_path: cfg_path.clone(),
+            exe: PathBuf::new(),
+            config_broken: false,
+            rx: ev_rx,
+            device_tx: Some(dev_tx),
+            device: Some(DeviceStatus {
+                connected: true,
+                mouse_awake: true,
+                read_failed: false,
+                dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+                active_stage: 2,
+                screen: true,
+            }),
+            battery: Some(85),
+            driver_conflict: false,
+            driver_leftover: false,
+            exit_deadline: None,
+            active_profile: None,
+            applied_profile: None,
+            profile_pending: false,
+            icon: null_mut(),
+            icon_key: (None, false),
+            tray_ok: false,
+            tray_retries: 0,
+            pending_notice: None,
+            last_error: None,
+            settings_child: None,
+        };
+        let call = |hub: &mut Hub, req: PipeRequest| {
+            let (tx, rx) = mpsc::channel();
+            hub.on_pipe(req, tx);
+            rx.recv().unwrap()
+        };
+
+        // 1. Startup + non-mouse setting save on empty config -> 0 ApplyProfile on fake channel.
+        hub.evaluate_foreground();
+        assert!(dev_rx.try_recv().is_err());
+        let mut st = EditState::new(hub.cfg.clone());
+        st.set_language(crate::i18n::LanguagePref::ZhCn);
+        st.set_battery_notify(false);
+        let resp = call(
+            &mut hub,
+            PipeRequest::SetConfig {
+                config: Box::new(st.auto_save_config().unwrap()),
+            },
+        );
+        assert!(resp.ok);
+        assert!(dev_rx.try_recv().is_err(), "local-only save must not touch hardware");
+
+        // 2. Nonzero hardware slot (e.g. slot 2) manual ReadMouse -> import_first_profile -> SetConfig -> 0 ApplyProfile.
+        let mut st_read = EditState::new(hub.cfg.clone());
+        let read_from_slot2 = crate::config::Profile {
+            name: "Varsayılan".into(),
+            dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+            active_stage: 2,
+            report_rate_hz: 2000,
+            ..crate::config::Profile::default()
+        };
+        crate::i18n::with_locale(crate::i18n::Locale::ZhCn, || {
+            let imported_name = st_read.import_first_profile(read_from_slot2);
+            assert_eq!(imported_name, "默认");
+        });
+        assert_eq!(st_read.cfg.default_profile, "");
+        let resp2 = call(
+            &mut hub,
+            PipeRequest::SetConfig {
+                config: Box::new(st_read.auto_save_config().unwrap()),
+            },
+        );
+        assert!(resp2.ok);
+        assert!(
+            dev_rx.try_recv().is_err(),
+            "reading nonzero slot into empty config must save locally without rewriting slot 0"
+        );
+
+        // 3. Creating first profile on empty config -> SetConfig -> 0 ApplyProfile until user activates/sets default.
+        hub.cfg = Config::default();
+        let mut st_new = EditState::new(hub.cfg.clone());
+        st_new.create_profile("Oyun", None).unwrap();
+        assert_eq!(st_new.cfg.default_profile, "");
+        let resp3 = call(
+            &mut hub,
+            PipeRequest::SetConfig {
+                config: Box::new(st_new.auto_save_config().unwrap()),
+            },
+        );
+        assert!(resp3.ok);
+        assert!(
+            dev_rx.try_recv().is_err(),
+            "creating first profile on empty config must not overwrite hardware automatically"
+        );
+
+        // 4. Explicit ApplyProfile or explicit set_default + SetConfig dispatches ApplyProfile normally.
+        let explicit = call(
+            &mut hub,
+            PipeRequest::ApplyProfile {
+                name: "Oyun".into(),
+            },
+        );
+        assert!(explicit.ok);
+        assert!(matches!(
+            dev_rx.try_recv(),
+            Ok(DeviceCmd::ApplyProfile { profile, slot: 1 }) if profile.name == "Oyun"
+        ));
+
+        // 5. Probe read_failed sets status.read_failed and clears hub.last_error on recovery.
+        hub.on_event(AppEvent::Device(DeviceStatus {
+            connected: true,
+            mouse_awake: false,
+            read_failed: true,
+            screen: true,
+            ..DeviceStatus::default()
+        }));
+        hub.on_event(AppEvent::Error("Fare durumu okunamadı: bozuk 212".into()));
+        assert!(hub.status_data().read_failed);
+        assert!(hub.status_data().last_error.is_some());
+        hub.on_event(AppEvent::Error(String::new()));
+        hub.on_event(AppEvent::Device(DeviceStatus {
+            connected: true,
+            mouse_awake: true,
+            read_failed: false,
+            dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+            active_stage: 2,
+            screen: true,
+        }));
+        assert!(!hub.status_data().read_failed);
+        assert!(hub.status_data().last_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn warn_when_at_or_below_highest_threshold() {
         assert!(is_warn(Some(20), &[10, 20]));
         assert!(is_warn(Some(5), &[20, 10]));
@@ -1991,6 +2177,7 @@ mod tests {
             device: Some(DeviceStatus {
                 connected: true,
                 mouse_awake: false,
+                read_failed: false,
                 dpi_stages: vec![800, 1600],
                 active_stage: 0,
                 screen: true,
@@ -2039,6 +2226,7 @@ mod tests {
         hub.on_event(AppEvent::Device(DeviceStatus {
             connected: true,
             mouse_awake: true,
+            read_failed: false,
             dpi_stages: vec![800, 1600],
             active_stage: 0,
             screen: true,
@@ -2082,6 +2270,7 @@ mod tests {
         hub.on_event(AppEvent::Device(DeviceStatus {
             connected: true,
             mouse_awake: true,
+            read_failed: false,
             dpi_stages: vec![800],
             active_stage: 0,
             screen: false,

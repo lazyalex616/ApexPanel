@@ -279,6 +279,7 @@ struct Worker {
     need_first: bool,
     wired_write: bool,
     status: DeviceStatus,
+    probe_error_active: bool,
     last_error: Option<String>,
     next_driver: Instant,
     /// Son bildirilen "yalnızca iot_driver açık" durumu.
@@ -311,6 +312,7 @@ pub fn spawn(sink: EventSink, init: WorkerInit) -> Sender<DeviceCmd> {
                 need_first: init.need_first_profile,
                 wired_write: init.wired_write,
                 status: DeviceStatus::default(),
+                probe_error_active: false,
                 last_error: None,
                 next_driver: now,
                 leftover: false,
@@ -507,6 +509,7 @@ impl Worker {
         }
         self.gate.connected = false;
         self.gate.awake = false;
+        self.probe_error_active = false;
         self.status = DeviceStatus::default();
     }
 
@@ -643,12 +646,19 @@ impl Worker {
         match mouse::read_profile(link) {
             Ok((p, _, _)) => {
                 self.gate.awake = true;
+                self.status.read_failed = false;
                 self.status.dpi_stages = p.dpi_stages;
                 self.status.active_stage = p.active_stage;
+                if self.probe_error_active {
+                    self.probe_error_active = false;
+                    self.last_error = None;
+                    self.sink.send(AppEvent::Error(String::new()));
+                }
                 true
             }
             Err(MouseError::Asleep) => {
                 self.gate.awake = false;
+                self.status.read_failed = false;
                 false
             }
             Err(MouseError::Dead(_)) => {
@@ -657,11 +667,14 @@ impl Worker {
             }
             Err(MouseError::Driver) => {
                 self.gate.awake = false;
+                self.status.read_failed = false;
                 self.check_driver();
                 false
             }
             Err(MouseError::Failed(m)) => {
                 self.gate.awake = false;
+                self.status.read_failed = true;
+                self.probe_error_active = true;
                 let msg = match crate::i18n::locale() {
                     crate::i18n::Locale::En => format!("Could not read mouse status: {m}"),
                     crate::i18n::Locale::ZhCn => format!("无法读取鼠标状态：{m}"),
@@ -741,11 +754,17 @@ impl Worker {
         match e {
             MouseError::Asleep => {
                 self.gate.awake = false;
+                self.status.read_failed = false;
                 self.emit_status();
             }
             MouseError::Dead(_) => self.lost(),
             MouseError::Driver => self.check_driver(),
-            MouseError::Failed(m) => self.report(format!("{ctx}: {m}")),
+            MouseError::Failed(m) => {
+                self.status.read_failed = true;
+                self.probe_error_active = true;
+                self.emit_status();
+                self.report(format!("{ctx}: {m}"));
+            }
         }
     }
 

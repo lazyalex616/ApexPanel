@@ -735,11 +735,12 @@ pub fn refresh(sh: &Shell, win: &AppWindow, st: &EditState, ready: bool) {
     g.set_clock_sync(cfg.clock_sync);
     let picture = st.design();
     let active_design_name = picture.map(|d| d.name.as_str()).unwrap_or("");
+    let raw_designs: Vec<String> = cfg.designs.iter().map(|d| d.name.clone()).collect();
     let tpl_rows: Vec<ScreenTemplateRow> = cfg
         .designs
         .iter()
         .map(|d| ScreenTemplateRow {
-            name: d.name.as_str().into(),
+            name: crate::i18n::display_design_name(&d.name, &raw_designs).into(),
             selected: !g.get_show_gif() && d.name == active_design_name,
             is_auto: cfg.auto_design.as_deref() == Some(d.name.as_str()),
         })
@@ -845,6 +846,7 @@ pub fn on_status(sh: &Rc<Shell>, st: &StatusData, recovered: bool) {
             .dpi_stages
             .get(usize::from(st.active_stage))
             .copied()
+            .filter(|&v| v != 0)
             .or(live.dpi);
         if !st.active_profile.is_empty() {
             live.profile.clone_from(&st.active_profile);

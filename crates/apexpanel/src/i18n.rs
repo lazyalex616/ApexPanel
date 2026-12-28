@@ -159,6 +159,88 @@ pub fn pick<'a>(en: &'a str, zh: &'a str, tr: &'a str) -> &'a str {
     }
 }
 
+pub const BUILTIN_DEFAULT_NAMES: [&str; 3] = ["Varsayılan", "Default", "默认"];
+pub const BUILTIN_DESIGN_NAMES: [&str; 3] = ["Resim", "Image", "图片"];
+
+pub fn is_builtin_default_name(name: &str) -> bool {
+    BUILTIN_DEFAULT_NAMES.contains(&name.trim())
+}
+
+pub fn default_profile_name() -> &'static str {
+    pick("Default", "默认", "Varsayılan")
+}
+
+/// Maps a stored profile name to its UI display label: built-in default names localize to the
+/// current UI language unless another profile in `all_raw` already uses that target name.
+pub fn display_profile_name<'a>(raw: &'a str, all_raw: &[String]) -> &'a str {
+    if is_builtin_default_name(raw) {
+        let target = default_profile_name();
+        if target == raw || !all_raw.iter().any(|n| n == target) {
+            return target;
+        }
+    }
+    raw
+}
+
+pub fn is_builtin_design_name(name: &str) -> bool {
+    BUILTIN_DESIGN_NAMES.contains(&name.trim())
+}
+
+pub fn default_design_name() -> &'static str {
+    pick("Image", "图片", "Resim")
+}
+
+/// Maps a stored screen template name to its UI display label: built-in image design names
+/// localize to the current UI language unless another template in `all_raw` uses that target name.
+pub fn display_design_name<'a>(raw: &'a str, all_raw: &[String]) -> &'a str {
+    if is_builtin_design_name(raw) {
+        let target = default_design_name();
+        if target == raw || !all_raw.iter().any(|n| n == target) {
+            return target;
+        }
+    }
+    raw
+}
+
+pub fn battery_alert_summary(notify: bool, thresholds: &[u8]) -> String {
+    if !notify || thresholds.is_empty() {
+        return pick(
+            "Low-battery alerts are off.",
+            "低电量提醒已关闭。",
+            "Düşük pil bildirimleri kapalı.",
+        )
+        .into();
+    }
+    match locale() {
+        Locale::En => match thresholds {
+            [a] => format!("Alert at {a}%."),
+            [a, b] => format!("Alerts at {a}% and {b}%."),
+            many => {
+                let head: Vec<String> = many[..many.len() - 1]
+                    .iter()
+                    .map(|v| format!("{v}%"))
+                    .collect();
+                format!("Alerts at {}, and {}%.", head.join(", "), many[many.len() - 1])
+            }
+        },
+        Locale::ZhCn => {
+            let list: Vec<String> = thresholds.iter().map(|v| format!("{v}%")).collect();
+            format!("电量降至 {} 时提醒。", list.join("、"))
+        }
+        Locale::Tr => match thresholds {
+            [a] => format!("%{a} düzeyinde bildirim."),
+            [a, b] => format!("%{a} ve %{b} düzeylerinde bildirim."),
+            many => {
+                let head: Vec<String> = many[..many.len() - 1]
+                    .iter()
+                    .map(|v| format!("%{v}"))
+                    .collect();
+                format!("{} ve %{} düzeylerinde bildirim.", head.join(", "), many[many.len() - 1])
+            }
+        },
+    }
+}
+
 /// Turkish locative suffix for slots 1..=5 (`D7`: scoped strictly to `Locale::Tr`).
 pub fn turkish_slot_locative(slot1: u8) -> &'static str {
     match slot1 {
@@ -286,5 +368,27 @@ mod tests {
             assert_eq!(pick("Save", "保存", "Kaydet"), "保存");
         });
         assert_eq!(locale(), Locale::Tr);
+    }
+
+    #[test]
+    fn builtin_profile_and_design_names_localize_without_colliding_with_user_names() {
+        let profiles = vec!["Varsayılan".to_string(), "Oyun".to_string()];
+        let colliding_profiles = vec!["Varsayılan".to_string(), "默认".to_string()];
+        let designs = vec!["Resim".to_string(), "QR Kartı".to_string()];
+        let colliding_designs = vec!["Resim".to_string(), "Image".to_string()];
+
+        with_locale(Locale::ZhCn, || {
+            assert_eq!(display_profile_name("Varsayılan", &profiles), "默认");
+            assert_eq!(
+                display_profile_name("Varsayılan", &colliding_profiles),
+                "Varsayılan"
+            );
+            assert_eq!(display_design_name("Resim", &designs), "图片");
+        });
+        with_locale(Locale::En, || {
+            assert_eq!(display_profile_name("Varsayılan", &profiles), "Default");
+            assert_eq!(display_design_name("Resim", &designs), "Image");
+            assert_eq!(display_design_name("Resim", &colliding_designs), "Resim");
+        });
     }
 }

@@ -75,26 +75,35 @@ impl ScreenCfg {
     }
 
     fn sanitize(&mut self, w: &mut Vec<String>) {
+        use crate::i18n::{locale, Locale};
         if self.auto_layer >= LAYERS {
-            w.push(format!(
-                "Ekran katmanı {} yerine 5 yapıldı",
-                self.auto_layer
-            ));
+            let old = self.auto_layer;
+            w.push(match locale() {
+                Locale::En => format!("Screen slot {old} clamped to 5"),
+                Locale::ZhCn => format!("屏幕槽位 {old} 已修正为 5"),
+                Locale::Tr => format!("Ekran katmanı {old} yerine 5 yapıldı"),
+            });
             self.auto_layer = LAYERS - 1;
         }
         let m = self.auto_min_minutes.clamp(MIN_AUTO_MINUTES, 24 * 60);
         if m != self.auto_min_minutes {
-            w.push(format!(
-                "Otomatik ekran aralığı {} dk değeri {m} dk yapıldı",
-                self.auto_min_minutes
-            ));
+            let old = self.auto_min_minutes;
+            w.push(match locale() {
+                Locale::En => format!("Auto-screen interval {old} min clamped to {m} min"),
+                Locale::ZhCn => format!("自动刷新间隔 {old} 分钟已修正为 {m} 分钟"),
+                Locale::Tr => format!("Otomatik ekran aralığı {old} dk değeri {m} dk yapıldı"),
+            });
             self.auto_min_minutes = m;
         }
         if let Some(name) = self.auto_design.clone() {
             if self.design(&name).is_none() {
-                w.push(format!(
-                    "Ekran tasarımı '{name}' yok; otomatik güncelleme kapatıldı"
-                ));
+                w.push(match locale() {
+                    Locale::En => format!("Screen design '{name}' missing; auto-update disabled"),
+                    Locale::ZhCn => format!("屏幕模板“{name}”不存在，已关闭自动刷新"),
+                    Locale::Tr => {
+                        format!("Ekran tasarımı '{name}' yok; otomatik güncelleme kapatıldı")
+                    }
+                });
                 self.auto_design = None;
             }
         }
@@ -239,6 +248,7 @@ pub enum LoadOutcome {
 /// Tuş atamalarını doğrular ve kanonik biçime (`01 00 F0 00`) getirir. Geçersizse (6 eleman değil,
 /// hex bozuk) ya da hiçbir girişte sol tık yoksa alanı boşaltır (tuşlara dokunulmaz) ve uyarı döner.
 fn sanitize_keys(name: &str, keys: &mut Vec<String>) -> Option<String> {
+    use crate::i18n::{locale, Locale};
     if keys.is_empty() {
         return None;
     }
@@ -247,22 +257,34 @@ fn sanitize_keys(name: &str, keys: &mut Vec<String>) -> Option<String> {
         .flatten();
     let Some(codes) = codes else {
         keys.clear();
-        return Some(format!(
-            "Profil '{name}': tuş atamaları geçersiz (6 giriş ve \"01 00 F0 00\" biçimi gerekir), uygulanmadı"
-        ));
+        return Some(match locale() {
+            Locale::En => format!(
+                "Profile '{name}': invalid button bindings (expected 6 entries formatted as \"01 00 F0 00\"); bindings were cleared"
+            ),
+            Locale::ZhCn => format!(
+                "配置“{name}”：按键映射格式无效（需 6 项“01 00 F0 00”格式），未应用按键映射"
+            ),
+            Locale::Tr => format!(
+                "Profil '{name}': tuş atamaları geçersiz (6 giriş ve \"01 00 F0 00\" biçimi gerekir), uygulanmadı"
+            ),
+        });
     };
     if !codes.contains(&LEFT_CLICK) {
         keys.clear();
-        return Some(format!(
-            "Profil '{name}': Sol tık atanmamış; tuş atamaları uygulanmadı"
-        ));
+        return Some(match locale() {
+            Locale::En => format!("Profile '{name}': Left Click is not assigned; button bindings were cleared"),
+            Locale::ZhCn => format!("配置“{name}”：未分配左键点击，未应用按键映射"),
+            Locale::Tr => format!("Profil '{name}': Sol tık atanmamış; tuş atamaları uygulanmadı"),
+        });
     }
     if let Some(bad) = codes.iter().find(|c| !is_supported(**c)) {
         let bad = code_to_hex(*bad);
         keys.clear();
-        return Some(format!(
-            "Profil '{name}': desteklenmeyen tuş kodu ({bad}); tuş atamaları uygulanmadı"
-        ));
+        return Some(match locale() {
+            Locale::En => format!("Profile '{name}': unsupported key code ({bad}); button bindings were cleared"),
+            Locale::ZhCn => format!("配置“{name}”：不支持的按键代码（{bad}），未应用按键映射"),
+            Locale::Tr => format!("Profil '{name}': desteklenmeyen tuş kodu ({bad}); tuş atamaları uygulanmadı"),
+        });
     }
     *keys = codes.into_iter().map(code_to_hex).collect();
     None
@@ -303,16 +325,19 @@ impl Profile {
 
 impl Config {
     pub fn load(path: &Path) -> (Config, LoadOutcome) {
+        use crate::i18n::{locale, Locale};
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return (Config::default(), LoadOutcome::Missing)
             }
             Err(e) => {
-                return (
-                    Config::default(),
-                    LoadOutcome::Broken(format!("Dosya okunamadı: {e}")),
-                )
+                let msg = match locale() {
+                    Locale::En => format!("Could not read file: {e}"),
+                    Locale::ZhCn => format!("无法读取文件：{e}"),
+                    Locale::Tr => format!("Dosya okunamadı: {e}"),
+                };
+                return (Config::default(), LoadOutcome::Broken(msg));
             }
         };
         match toml::from_str::<Config>(&text) {
@@ -320,10 +345,14 @@ impl Config {
                 let warnings = cfg.sanitize();
                 (cfg, LoadOutcome::Loaded(warnings))
             }
-            Err(e) => (
-                Config::default(),
-                LoadOutcome::Broken(format!("Ayar dosyası bozuk: {e}")),
-            ),
+            Err(e) => {
+                let msg = match locale() {
+                    Locale::En => format!("Settings file is corrupted: {e}"),
+                    Locale::ZhCn => format!("配置文件已损坏：{e}"),
+                    Locale::Tr => format!("Ayar dosyası bozuk: {e}"),
+                };
+                (Config::default(), LoadOutcome::Broken(msg))
+            }
         }
     }
 
@@ -368,24 +397,30 @@ impl Config {
         Ok(true)
     }
 
-    /// Geçersiz değerleri kırpar; yapılan düzeltmeleri Türkçe uyarı olarak döndürür.
+    /// Geçersiz değerleri kırpar; yapılan düzeltmeleri etkin dilde uyarı olarak döndürür.
     pub fn sanitize(&mut self) -> Vec<String> {
+        use crate::i18n::{locale, pick, Locale};
         let mut w = Vec::new();
+        self.default_profile = self.default_profile.trim().to_string();
 
         let d = self.switch_delay_ms.clamp(300, 10000);
         if d != self.switch_delay_ms {
-            w.push(format!(
-                "switch-delay-ms {} değeri {} olarak düzeltildi",
-                self.switch_delay_ms, d
-            ));
+            let old = self.switch_delay_ms;
+            w.push(match locale() {
+                Locale::En => format!("switch-delay-ms {old} clamped to {d}"),
+                Locale::ZhCn => format!("switch-delay-ms {old} 已修正为 {d}"),
+                Locale::Tr => format!("switch-delay-ms {old} değeri {d} olarak düzeltildi"),
+            });
             self.switch_delay_ms = d;
         }
         let d = self.osd.duration_ms.clamp(500, 5000);
         if d != self.osd.duration_ms {
-            w.push(format!(
-                "osd duration-ms {} değeri {} olarak düzeltildi",
-                self.osd.duration_ms, d
-            ));
+            let old = self.osd.duration_ms;
+            w.push(match locale() {
+                Locale::En => format!("osd duration-ms {old} clamped to {d}"),
+                Locale::ZhCn => format!("osd duration-ms {old} 已修正为 {d}"),
+                Locale::Tr => format!("osd duration-ms {old} değeri {d} olarak düzeltildi"),
+            });
             self.osd.duration_ms = d;
         }
 
@@ -394,17 +429,45 @@ impl Config {
         self.battery.thresholds.sort_unstable_by(|a, b| b.cmp(a));
         self.battery.thresholds.dedup();
         if before != self.battery.thresholds {
-            w.push("Pil eşikleri düzeltildi (1-100 aralığı, azalan sıra)".into());
+            w.push(
+                pick(
+                    "Battery thresholds adjusted (1–100, descending order)",
+                    "低电量阈值已修正（范围 1–100，降序排列）",
+                    "Pil eşikleri düzeltildi (1-100 aralığı, azalan sıra)",
+                )
+                .into(),
+            );
+        }
+
+        for (idx, p) in self.profiles.iter_mut().enumerate() {
+            let trimmed = p.name.trim();
+            if trimmed.is_empty() {
+                let fallback = format!("{}-{}", pick("Profile", "配置", "Profil"), idx + 1);
+                w.push(match locale() {
+                    Locale::En => format!("Empty profile name replaced with '{fallback}'"),
+                    Locale::ZhCn => format!("空配置名称已替换为“{fallback}”"),
+                    Locale::Tr => format!("Boş profil adı '{fallback}' olarak düzeltildi"),
+                });
+                p.name = fallback;
+            } else if trimmed.len() != p.name.len() {
+                p.name = trimmed.to_string();
+            }
         }
 
         let mut seen = std::collections::HashSet::with_capacity(self.profiles.len());
         self.profiles.retain(|p| {
             let first = seen.insert(p.name.clone());
             if !first {
-                w.push(format!(
-                    "Profil '{}' birden çok kez tanımlı, ilki kullanılacak",
-                    p.name
-                ));
+                let n = &p.name;
+                w.push(match locale() {
+                    Locale::En => {
+                        format!("Profile '{n}' defined multiple times; keeping the first")
+                    }
+                    Locale::ZhCn => format!("配置“{n}”重复定义，已保留第一项"),
+                    Locale::Tr => {
+                        format!("Profil '{n}' birden çok kez tanımlı, ilki kullanılacak")
+                    }
+                });
             }
             first
         });
@@ -413,16 +476,26 @@ impl Config {
             let name = p.name.clone();
             let dpi: Vec<u32> = p.dpi_stages.iter().map(|&v| sanitize_slot_dpi(v)).collect();
             if dpi != p.dpi_stages {
-                w.push(format!(
-                    "Profil '{name}': DPI değerleri 50'nin katına ve 50-42000 aralığına düzeltildi"
-                ));
+                w.push(match locale() {
+                    Locale::En => format!(
+                        "Profile '{name}': DPI values rounded to steps of 50 within 50–42000"
+                    ),
+                    Locale::ZhCn => format!(
+                        "配置“{name}”：DPI 值已修正为 50–42000 范围内 50 的倍数"
+                    ),
+                    Locale::Tr => format!(
+                        "Profil '{name}': DPI değerleri 50'nin katına ve 50-42000 aralığına düzeltildi"
+                    ),
+                });
                 p.dpi_stages = dpi;
             }
             if p.dpi_stages.len() > MAX_STAGES {
                 p.dpi_stages.truncate(MAX_STAGES);
-                w.push(format!(
-                    "Profil '{name}': en fazla {MAX_STAGES} DPI kademesi kullanılır"
-                ));
+                w.push(match locale() {
+                    Locale::En => format!("Profile '{name}': at most {MAX_STAGES} DPI stages are used"),
+                    Locale::ZhCn => format!("配置“{name}”：最多使用 {MAX_STAGES} 个 DPI 档位"),
+                    Locale::Tr => format!("Profil '{name}': en fazla {MAX_STAGES} DPI kademesi kullanılır"),
+                });
             }
             if !p.dpi_stages_y.is_empty() {
                 let mut fixed_y = Vec::with_capacity(p.dpi_stages.len());
@@ -435,9 +508,17 @@ impl Config {
                     }
                 }
                 if fixed_y != p.dpi_stages_y {
-                    w.push(format!(
-                        "Profil '{name}': Y ekseni DPI değerleri X yuvalarıyla hizalanıp 50-42000 aralığına düzeltildi"
-                    ));
+                    w.push(match locale() {
+                        Locale::En => format!(
+                            "Profile '{name}': Y-axis DPI values aligned with X slots and clamped to 50–42000"
+                        ),
+                        Locale::ZhCn => format!(
+                            "配置“{name}”：Y 轴 DPI 值已与 X 槽位对齐并修正至 50–42000 范围"
+                        ),
+                        Locale::Tr => format!(
+                            "Profil '{name}': Y ekseni DPI değerleri X yuvalarıyla hizalanıp 50-42000 aralığına düzeltildi"
+                        ),
+                    });
                     p.dpi_stages_y = fixed_y;
                 }
             }
@@ -449,33 +530,59 @@ impl Config {
                     p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[idx]);
                 }
                 if p.stage_colors != before_cols {
-                    w.push(format!(
-                        "Profil '{name}': DPI kademe renkleri kademe sayısıyla ({}) hizalandı",
-                        p.dpi_stages.len()
-                    ));
+                    let count = p.dpi_stages.len();
+                    w.push(match locale() {
+                        Locale::En => format!(
+                            "Profile '{name}': DPI stage colors aligned to stage count ({count})"
+                        ),
+                        Locale::ZhCn => format!(
+                            "配置“{name}”：DPI 档位颜色已与档位数量（{count}）对齐"
+                        ),
+                        Locale::Tr => format!(
+                            "Profil '{name}': DPI kademe renkleri kademe sayısıyla ({count}) hizalandı"
+                        ),
+                    });
                 }
             }
             if !p.has_usable_dpi() {
-                w.push(format!(
-                    "Profil '{name}': DPI listesi boş, profil uygulanmayacak"
-                ));
+                w.push(match locale() {
+                    Locale::En => format!("Profile '{name}': DPI list is empty; profile will not be applied"),
+                    Locale::ZhCn => format!("配置“{name}”：无可用 DPI 档位，不会下发该配置"),
+                    Locale::Tr => format!("Profil '{name}': DPI listesi boş, profil uygulanmayacak"),
+                });
                 if p.active_stage != 0 {
                     p.active_stage = 0;
-                    w.push(format!("Profil '{name}': etkin kademe 0 yapıldı"));
+                    w.push(match locale() {
+                        Locale::En => format!("Profile '{name}': active stage set to 0"),
+                        Locale::ZhCn => format!("配置“{name}”：当前档位已重置为 0"),
+                        Locale::Tr => format!("Profil '{name}': etkin kademe 0 yapıldı"),
+                    });
                 }
             } else if let Some(first) = first_enabled_stage(&p.dpi_stages) {
                 if usize::from(p.active_stage) >= p.dpi_stages.len()
                     || p.dpi_stages[usize::from(p.active_stage)] == 0
                 {
                     p.active_stage = first;
-                    w.push(format!("Profil '{name}': etkin kademe {first} yapıldı"));
+                    w.push(match locale() {
+                        Locale::En => format!("Profile '{name}': active stage set to {first}"),
+                        Locale::ZhCn => format!("配置“{name}”：当前档位已调整为 {first}"),
+                        Locale::Tr => format!("Profil '{name}': etkin kademe {first} yapıldı"),
+                    });
                 }
             }
             if !REPORT_RATES.contains(&p.report_rate_hz) {
-                w.push(format!(
-                    "Profil '{name}': tarama hızı {} Hz desteklenmiyor, 1000 Hz yapıldı",
-                    p.report_rate_hz
-                ));
+                let bad_hz = p.report_rate_hz;
+                w.push(match locale() {
+                    Locale::En => format!(
+                        "Profile '{name}': polling rate {bad_hz} Hz unsupported; set to 1000 Hz"
+                    ),
+                    Locale::ZhCn => format!(
+                        "配置“{name}”：不支持回报率 {bad_hz} Hz，已设为 1000 Hz"
+                    ),
+                    Locale::Tr => format!(
+                        "Profil '{name}': tarama hızı {bad_hz} Hz desteklenmiyor, 1000 Hz yapıldı"
+                    ),
+                });
                 p.report_rate_hz = 1000;
             }
             if let Some(msg) = sanitize_keys(&name, &mut p.keys) {
@@ -483,25 +590,43 @@ impl Config {
             }
             let db = p.debounce_ms.min(50);
             if db != p.debounce_ms {
-                w.push(format!(
-                    "Profil '{name}': debounce {} ms değeri {} ms yapıldı",
-                    p.debounce_ms, db
-                ));
+                let old = p.debounce_ms;
+                w.push(match locale() {
+                    Locale::En => format!("Profile '{name}': debounce {old} ms clamped to {db} ms"),
+                    Locale::ZhCn => format!("配置“{name}”：按键消抖 {old} ms 已修正为 {db} ms"),
+                    Locale::Tr => format!("Profil '{name}': debounce {old} ms değeri {db} ms yapıldı"),
+                });
                 p.debounce_ms = db;
             }
             if let Some(s) = p.sleep_s.filter(|&s| s > SLEEP_MAX_S) {
-                w.push(format!(
-                    "Profil '{name}': uyku süresi {s} sn değeri {SLEEP_MAX_S} sn yapıldı"
-                ));
+                w.push(match locale() {
+                    Locale::En => format!(
+                        "Profile '{name}': sleep timeout {s} s clamped to {SLEEP_MAX_S} s"
+                    ),
+                    Locale::ZhCn => format!(
+                        "配置“{name}”：休眠时间 {s} 秒已修正为 {SLEEP_MAX_S} 秒"
+                    ),
+                    Locale::Tr => format!(
+                        "Profil '{name}': uyku süresi {s} sn değeri {SLEEP_MAX_S} sn yapıldı"
+                    ),
+                });
                 p.sleep_s = Some(SLEEP_MAX_S);
             }
             for (axis, field) in [("X", &mut p.x_sensitivity), ("Y", &mut p.y_sensitivity)] {
                 if let Some(v) = *field {
                     let clamped = v.clamp(SENSITIVITY_MIN, SENSITIVITY_MAX);
                     if clamped != v {
-                        w.push(format!(
-                            "Profil '{name}': {axis} hassasiyeti {v} değeri {clamped} yapıldı ({SENSITIVITY_MIN}-{SENSITIVITY_MAX})"
-                        ));
+                        w.push(match locale() {
+                            Locale::En => format!(
+                                "Profile '{name}': {axis} sensitivity {v} clamped to {clamped} ({SENSITIVITY_MIN}–{SENSITIVITY_MAX})"
+                            ),
+                            Locale::ZhCn => format!(
+                                "配置“{name}”：{axis} 轴灵敏度 {v} 已修正为 {clamped}（{SENSITIVITY_MIN}–{SENSITIVITY_MAX}）"
+                            ),
+                            Locale::Tr => format!(
+                                "Profil '{name}': {axis} hassasiyeti {v} değeri {clamped} yapıldı ({SENSITIVITY_MIN}-{SENSITIVITY_MAX})"
+                            ),
+                        });
                         *field = Some(clamped);
                     }
                 }
@@ -510,10 +635,20 @@ impl Config {
 
         for g in &self.games {
             if !seen.contains(&g.profile) {
-                w.push(format!(
-                    "Oyun '{}' var olmayan '{}' profiline bağlı, yok sayılacak",
-                    g.exe, g.profile
-                ));
+                w.push(match locale() {
+                    Locale::En => format!(
+                        "Game '{}' is bound to missing profile '{}'; binding will be ignored",
+                        g.exe, g.profile
+                    ),
+                    Locale::ZhCn => format!(
+                        "程序“{}”绑定了不存在的配置“{}”，将被忽略",
+                        g.exe, g.profile
+                    ),
+                    Locale::Tr => format!(
+                        "Oyun '{}' var olmayan '{}' profiline bağlı, yok sayılacak",
+                        g.exe, g.profile
+                    ),
+                });
             }
         }
         self.screen.sanitize(&mut w);
