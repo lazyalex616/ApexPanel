@@ -101,6 +101,51 @@ const PIPE_TIMEOUT_DEVICE: std::time::Duration = std::time::Duration::from_secs(
 /// ~1,1 sn) ve geri alma payı 60 sn'yi aşabilir; süre dolsa da işçi yazmayı sürdürür.
 const PIPE_TIMEOUT_RESTORE: std::time::Duration = std::time::Duration::from_secs(120);
 
+const SET_CONFIG_HEADROOM: usize = 64;
+const IPC_CONFIG_TOO_LARGE_LOAD: &str =
+    "Ayarlar 64 KiB yerel iletişim sınırını aşıyor; ayar penceresinde açılamadı.";
+const IPC_CONFIG_TOO_LARGE_SAVE: &str =
+    "Ayarlar 64 KiB yerel iletişim sınırını aşıyor; kaydedilmedi.";
+
+fn fits_pipe_budget(resp: &PipeResponse, headroom: usize) -> bool {
+    serde_json::to_vec(resp).is_ok_and(|b| b.len().saturating_add(headroom) <= pipe::MAX_LINE)
+}
+
+pub(crate) fn get_config_response(cfg: &Config) -> PipeResponse {
+    let resp = PipeResponse::from_data(Ok(cfg));
+    if fits_pipe_budget(&resp, 0) {
+        resp
+    } else {
+        PipeResponse::err(IPC_CONFIG_TOO_LARGE_LOAD)
+    }
+}
+
+fn fit_set_config_warnings(cfg: &Config, warnings: Vec<String>) -> Result<Vec<String>, String> {
+    if !fits_pipe_budget(&PipeResponse::from_data(Ok(cfg)), 0) {
+        return Err(IPC_CONFIG_TOO_LARGE_SAVE.into());
+    }
+    let fits = |w: &[String]| {
+        let probe = PipeResponse::ok(serde_json::json!({ "config": cfg, "warnings": w }));
+        fits_pipe_budget(&probe, SET_CONFIG_HEADROOM)
+    };
+    if fits(&warnings) {
+        return Ok(warnings);
+    }
+    if warnings.len() > 1 {
+        let summary = vec![
+            warnings[0].clone(),
+            format!("(+{} düzeltme daha)", warnings.len() - 1),
+        ];
+        if fits(&summary) {
+            return Ok(summary);
+        }
+    }
+    if fits(&[]) {
+        return Ok(Vec::new());
+    }
+    Err(IPC_CONFIG_TOO_LARGE_SAVE.into())
+}
+
 /// Arayüzden gelen config'te hub'ın yönettiği alanları (yedek yolu, kablolu yazma) mevcut
 /// değerinde tutar: arayüz bunları göstermez/değiştirmez, eski kopyası değişikliğin üzerine
 /// yazmamalı (`wired_write` yalnızca `config.toml`'dan ve uygulama yeniden başlayınca değişir).
@@ -552,7 +597,7 @@ impl Hub {
     fn on_pipe(&mut self, req: PipeRequest, reply: Sender<PipeResponse>) {
         let resp = match req {
             PipeRequest::Status => PipeResponse::from_data(Ok(self.status_data())),
-            PipeRequest::GetConfig => PipeResponse::from_data(Ok(&self.cfg)),
+            PipeRequest::GetConfig => get_config_response(&self.cfg),
             PipeRequest::SetConfig { config } => self.set_config(*config),
             PipeRequest::ApplyProfile { name } => {
                 if self.cfg.profile(&name).is_none() {
@@ -685,6 +730,17 @@ impl Hub {
         let mut warnings = new.sanitize();
         // Yedek yolunu hub yönetir; arayüzden gelen değer yok sayılır.
         keep_hub_owned(&mut new, &self.cfg);
+        if !fits_pipe_budget(&PipeResponse::from_data(Ok(&new)), 0) {
+            return PipeResponse::err(IPC_CONFIG_TOO_LARGE_SAVE);
+        }
+        warnings.extend(screen_store::import_images(
+            &self.cfg_path.with_file_name("screen"),
+            &mut new.screen.designs,
+        ));
+        warnings = match fit_set_config_warnings(&new, warnings) {
+            Ok(w) => w,
+            Err(e) => return PipeResponse::err(e),
+        };
         if self.config_broken && self.cfg_path.exists() {
             let bad = self
                 .cfg_path
@@ -693,11 +749,14 @@ impl Hub {
                 return PipeResponse::err(format!("Bozuk ayar dosyası kopyalanamadı: {e}"));
             }
             warnings.push(format!("Bozuk dosya {} olarak saklandı", bad.display()));
+            warnings = match fit_set_config_warnings(&new, warnings) {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&bad);
+                    return PipeResponse::err(e);
+                }
+            };
         }
-        warnings.extend(screen_store::import_images(
-            &self.cfg_path.with_file_name("screen"),
-            &mut new.screen.designs,
-        ));
         if let Err(e) = new.save(&self.cfg_path) {
             return PipeResponse::err(format!("Ayarlar kaydedilemedi: {e}"));
         }
@@ -705,6 +764,7 @@ impl Hub {
         if new.autostart != self.cfg.autostart && !self.exe.as_os_str().is_empty() {
             if let Err(e) = autostart::set(new.autostart, &self.exe) {
                 warnings.push(format!("Açılışta başlatma ayarlanamadı: {e}"));
+                warnings = fit_set_config_warnings(&new, warnings).unwrap_or_default();
             }
         }
         foreground::set_delay(new.switch_delay_ms);
@@ -1362,6 +1422,64 @@ mod tests {
         assert_eq!(
             kill_error_text(KillError::Failed),
             "Süreç kapatılamadı. Görev Yöneticisi'nden iot_driver sürecini sonlandırın."
+        );
+    }
+
+    #[test]
+    fn oversized_get_and_set_config_return_structured_errors_within_pipe_budget() {
+        use crate::config::Profile;
+
+        let mut huge = Config::default();
+        for i in 0..450 {
+            huge.profiles.push(Profile {
+                name: format!("Profil-{i:04}-uzun-ad"),
+                ..Profile::default()
+            });
+        }
+        let get_resp = get_config_response(&huge);
+        assert!(!get_resp.ok);
+        assert!(serde_json::to_vec(&get_resp).unwrap().len() <= pipe::MAX_LINE);
+        assert!(fit_set_config_warnings(&huge, Vec::new()).is_err());
+
+        // A small config with huge warning list summarizes warnings instead of exceeding MAX_LINE.
+        let mut small = Config::default();
+        small.profiles.push(Profile::default());
+        let many_warnings: Vec<String> = (0..1200)
+            .map(|i| format!("Profil 'Uzun-Ad-{i:04}' birden çok kez tanımlı, ilki kullanılacak"))
+            .collect();
+        let fitted = fit_set_config_warnings(&small, many_warnings).unwrap();
+        assert_eq!(fitted.len(), 2);
+        let ok_resp = PipeResponse::ok(serde_json::json!({
+            "config": &small,
+            "warnings": &fitted,
+        }));
+        assert!(fits_pipe_budget(&ok_resp, SET_CONFIG_HEADROOM));
+
+        // Boundary config whose GetConfig fits MAX_LINE but whose SetConfig envelope does not is rejected.
+        let mut near = Config::default();
+        while serde_json::to_vec(&PipeResponse::from_data(Ok(&near)))
+            .unwrap()
+            .len()
+            + 260
+            < pipe::MAX_LINE
+        {
+            let i = near.profiles.len();
+            near.profiles.push(Profile {
+                name: format!("P{i:04}"),
+                ..Profile::default()
+            });
+        }
+        while serde_json::to_vec(&PipeResponse::from_data(Ok(&near)))
+            .unwrap()
+            .len()
+            < pipe::MAX_LINE - 12
+        {
+            near.profiles.last_mut().unwrap().name.push('x');
+        }
+        assert!(fits_pipe_budget(&PipeResponse::from_data(Ok(&near)), 0));
+        assert!(
+            fit_set_config_warnings(&near, Vec::new()).is_err(),
+            "SetConfig envelope exceeding 64 KiB budget must be refused before disk write"
         );
     }
 }
