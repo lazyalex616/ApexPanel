@@ -206,15 +206,40 @@ fn sync_autostart_with_rollback(
 /// `(active_profile_sifirlansin_mi, evaluate_foreground_calissin_mi)`.
 /// Yalnızca yerel ayarlar (ekran, pil/OSD, açılış, dil, geçiş gecikmesi) değiştiyse fareye
 /// gereksiz `ApplyProfile` gönderilmez.
-fn should_reevaluate_mouse(old: &Config, new: &Config, active: Option<&str>) -> (bool, bool) {
+fn should_reevaluate_mouse(
+    old: &Config,
+    new: &Config,
+    active: Option<&str>,
+    applied: Option<&str>,
+    fg_exe: Option<&str>,
+) -> (bool, bool) {
     if new.profiles.is_empty() {
-        return (active.is_some(), false);
+        return (active.is_some() || applied.is_some(), false);
     }
     let profiles_changed = old.profiles != new.profiles;
     let routing_changed = old.default_profile != new.default_profile
         || old.pinned_profile != new.pinned_profile
         || old.games != new.games;
-    (profiles_changed, profiles_changed || routing_changed)
+    if !profiles_changed && !routing_changed {
+        return (false, false);
+    }
+    let next_target = select(new, fg_exe);
+    if new.profile(next_target).is_none() {
+        // Hiçbir etkin varsayılan/sabit/oyun hedefi yoksa (ör. boş config'e profil içe aktarma)
+        // donanıma kendiliğinden yazılmaz; kullanıcı "Fareye uygula" ile onaylar.
+        let active_gone = active.is_some_and(|a| new.profile(a).is_none());
+        return (active_gone, false);
+    }
+    // Yalnızca seçili olmayan yeni bir profil eklendiyse/değiştiyse ve şu an donanımda doğrulanmış
+    // olan hedef profil (ve yuvası) birebir aynıysa gereksiz yeniden yazma yapılmaz.
+    if !routing_changed
+        && applied == Some(next_target)
+        && active == Some(next_target)
+        && old.profile(next_target) == new.profile(next_target)
+    {
+        return (false, false);
+    }
+    (profiles_changed, true)
 }
 
 /// Boru isteği süre içinde cevaplanmadığında dönen ileti.
@@ -1041,8 +1066,13 @@ impl Hub {
         if new.language != self.cfg.language {
             crate::i18n::set_global_locale(new.language.resolve());
         }
-        let (reset_active, eval_mouse) =
-            should_reevaluate_mouse(&self.cfg, &new, self.active_profile.as_deref());
+        let (reset_active, eval_mouse) = should_reevaluate_mouse(
+            &self.cfg,
+            &new,
+            self.active_profile.as_deref(),
+            self.applied_profile.as_deref(),
+            foreground::foreground_exe().as_deref(),
+        );
         self.cfg = new;
         self.config_revision = self.config_revision.wrapping_add(1);
         self.config_broken = false;
@@ -1690,22 +1720,49 @@ mod tests {
         local_edit.switch_delay_ms = 1500;
         local_edit.screen.clock_sync = false;
         assert_eq!(
-            should_reevaluate_mouse(&base, &local_edit, Some("Varsayılan")),
+            should_reevaluate_mouse(&base, &local_edit, Some("Varsayılan"), Some("Varsayılan"), None),
             (false, false)
         );
 
         let mut dpi_edit = base.clone();
         dpi_edit.profiles[0].report_rate_hz = 2000;
         assert_eq!(
-            should_reevaluate_mouse(&base, &dpi_edit, Some("Varsayılan")),
+            should_reevaluate_mouse(&base, &dpi_edit, Some("Varsayılan"), Some("Varsayılan"), None),
             (true, true)
         );
 
         let mut pin_edit = base.clone();
         pin_edit.pinned_profile = Some("Varsayılan".into());
         assert_eq!(
-            should_reevaluate_mouse(&base, &pin_edit, Some("Varsayılan")),
+            should_reevaluate_mouse(&base, &pin_edit, Some("Varsayılan"), Some("Varsayılan"), None),
             (false, true)
+        );
+
+        // Appending an imported profile without changing the active/applied target does not re-write hardware.
+        let mut imported = base.clone();
+        imported.profiles.push(crate::config::Profile {
+            name: "Turnuva".into(),
+            report_rate_hz: 4000,
+            ..crate::config::Profile::default()
+        });
+        assert_eq!(
+            should_reevaluate_mouse(&base, &imported, Some("Varsayılan"), Some("Varsayılan"), None),
+            (false, false)
+        );
+
+        // Importing into an empty config with empty default_profile never auto-writes to hardware.
+        let empty = Config {
+            default_profile: String::new(),
+            ..Config::default()
+        };
+        let mut imported_into_empty = empty.clone();
+        imported_into_empty.profiles.push(crate::config::Profile {
+            name: "Turnuva".into(),
+            ..crate::config::Profile::default()
+        });
+        assert_eq!(
+            should_reevaluate_mouse(&empty, &imported_into_empty, None, None, None),
+            (false, false)
         );
 
         // Kayıt defteri yazımı başarısız olursa `new.autostart` geri alınır, `autostart_silent` korunur.

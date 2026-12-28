@@ -926,3 +926,9 @@ msgstr "Etkin"
 
 msgid "Load"
 msgstr "Yükle"
+
+msgid "Import…"
+msgstr "İçe aktar…"
+
+msgid "Export…"
+msgstr "Dışa aktar…"

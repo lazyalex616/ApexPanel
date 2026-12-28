@@ -78,7 +78,6 @@ pub fn save_png(owner: Option<HWND>, suggested: &str) -> Option<String> {
     save(owner, filter, title, "png\0", suggested)
 }
 
-#[allow(dead_code)]
 pub fn pick_toml(owner: Option<HWND>) -> Option<String> {
     let filter = crate::i18n::pick(
         "TOML profile (*.toml)\0*.toml\0\0",
@@ -93,7 +92,6 @@ pub fn pick_toml(owner: Option<HWND>) -> Option<String> {
     pick(owner, filter, title)
 }
 
-#[allow(dead_code)]
 pub fn save_toml(owner: Option<HWND>, suggested: &str) -> Option<String> {
     let filter = crate::i18n::pick(
         "TOML profile (*.toml)\0*.toml\0\0",

@@ -14,6 +14,7 @@ const REPORT_RATES: [u32; 7] = [125, 250, 500, 1000, 2000, 4000, 8000];
 pub const MAX_STAGES: usize = MAX_DPI_STAGES;
 pub const SENSITIVITY_MIN: u8 = 1;
 pub const SENSITIVITY_MAX: u8 = 200;
+pub const MAX_IMPORT_TOML_BYTES: u64 = 1024 * 1024;
 
 fn default_autostart_silent() -> bool {
     true
@@ -522,6 +523,112 @@ impl Config {
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.name == name)
     }
+}
+
+pub fn save_profile_toml(path: &Path, profile: &Profile) -> Result<(), String> {
+    let text = toml::to_string_pretty(profile).map_err(|e| match crate::i18n::locale() {
+        crate::i18n::Locale::En => format!("Could not serialize profile: {e}"),
+        crate::i18n::Locale::ZhCn => format!("无法序列化配置：{e}"),
+        crate::i18n::Locale::Tr => format!("Profil dönüştürülemedi: {e}"),
+    })?;
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Could not create folder: {e}"),
+            crate::i18n::Locale::ZhCn => format!("无法创建目录：{e}"),
+            crate::i18n::Locale::Tr => format!("Klasör oluşturulamadı: {e}"),
+        })?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, text).map_err(|e| match crate::i18n::locale() {
+        crate::i18n::Locale::En => format!("Could not write file: {e}"),
+        crate::i18n::Locale::ZhCn => format!("无法写入文件：{e}"),
+        crate::i18n::Locale::Tr => format!("Dosya yazılamadı: {e}"),
+    })?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Could not save file: {e}"),
+            crate::i18n::Locale::ZhCn => format!("无法保存文件：{e}"),
+            crate::i18n::Locale::Tr => format!("Dosya kaydedilemedi: {e}"),
+        }
+    })
+}
+
+pub fn parse_imported_profiles(text: &str) -> Result<(Vec<Profile>, Vec<String>), String> {
+    let val: toml::Value = toml::from_str(text).map_err(|e| match crate::i18n::locale() {
+        crate::i18n::Locale::En => format!("Invalid TOML file: {e}"),
+        crate::i18n::Locale::ZhCn => format!("TOML 格式无效：{e}"),
+        crate::i18n::Locale::Tr => format!("Geçersiz TOML dosyası: {e}"),
+    })?;
+    let raw_profiles: Vec<Profile> = if val.get("profiles").and_then(|v| v.as_array()).is_some() {
+        let cfg: Config = val.try_into().map_err(|e| match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Invalid profile list: {e}"),
+            crate::i18n::Locale::ZhCn => format!("配置列表格式无效：{e}"),
+            crate::i18n::Locale::Tr => format!("Geçersiz profil listesi: {e}"),
+        })?;
+        cfg.profiles
+    } else if let Some(sub) = val.get("profile").filter(|v| v.is_table()).cloned() {
+        let p: Profile = sub.try_into().map_err(|e| match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Invalid profile table: {e}"),
+            crate::i18n::Locale::ZhCn => format!("配置表格式无效：{e}"),
+            crate::i18n::Locale::Tr => format!("Geçersiz profil tablosu: {e}"),
+        })?;
+        vec![p]
+    } else if val
+        .as_table()
+        .is_some_and(|t| t.contains_key("name") || t.contains_key("dpi-stages"))
+    {
+        let p: Profile = val.try_into().map_err(|e| match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Invalid profile: {e}"),
+            crate::i18n::Locale::ZhCn => format!("配置内容无效：{e}"),
+            crate::i18n::Locale::Tr => format!("Geçersiz profil: {e}"),
+        })?;
+        vec![p]
+    } else {
+        return Err(crate::i18n::pick(
+            "No valid mouse profile found in TOML file",
+            "TOML 文件中未找到有效的鼠标配置",
+            "TOML dosyasında geçerli bir fare profili bulunamadı",
+        )
+        .into());
+    };
+    let mut scratch = Config {
+        profiles: raw_profiles,
+        ..Config::default()
+    };
+    let warnings = scratch.sanitize();
+    scratch.profiles.retain(|p| p.has_usable_dpi());
+    if scratch.profiles.is_empty() {
+        return Err(crate::i18n::pick(
+            "Imported profile has no enabled DPI stages",
+            "导入的配置中没有启用的 DPI 档位",
+            "İçe aktarılan profilde etkin DPI kademesi yok",
+        )
+        .into());
+    }
+    Ok((scratch.profiles, warnings))
+}
+
+pub fn load_imported_profiles(path: &Path) -> Result<(Vec<Profile>, Vec<String>), String> {
+    let meta = std::fs::metadata(path).map_err(|e| match crate::i18n::locale() {
+        crate::i18n::Locale::En => format!("Could not read file: {e}"),
+        crate::i18n::Locale::ZhCn => format!("无法读取文件：{e}"),
+        crate::i18n::Locale::Tr => format!("Dosya okunamadı: {e}"),
+    })?;
+    if !meta.is_file() || meta.len() > MAX_IMPORT_TOML_BYTES {
+        return Err(crate::i18n::pick(
+            "Profile file can be at most 1 MiB",
+            "配置文件大小不能超过 1 MiB",
+            "Profil dosyası en fazla 1 MiB olabilir",
+        )
+        .into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| match crate::i18n::locale() {
+        crate::i18n::Locale::En => format!("Could not read UTF-8 TOML file: {e}"),
+        crate::i18n::Locale::ZhCn => format!("无法以 UTF-8 读取 TOML 文件：{e}"),
+        crate::i18n::Locale::Tr => format!("TOML dosyası UTF-8 olarak okunamadı: {e}"),
+    })?;
+    parse_imported_profiles(&text)
 }
 
 #[cfg(test)]

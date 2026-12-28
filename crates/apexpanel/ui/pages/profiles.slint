@@ -52,6 +52,8 @@ export global ProfilesState {
     callback game-pick-clicked();
     callback switch-delay-changed(int);
     callback switch-delay-draft(string);
+    callback import-clicked();
+    callback export-clicked();
 }
 
 // Satır içi vurgu renkli sayfa bağlantısı (klavye ve erişilebilirlik destekli).
@@ -184,6 +186,20 @@ export component ProfilesPage inherits Rectangle {
             subtitle: @tr("Use separate mouse settings per game; switches automatically when a bound app opens.");
             tier: body.tier;
 
+            Button {
+                icon: "\u{E8E5}";
+                text: @tr("Import…");
+                tier: body.tier;
+                enabled: ProfilesState.loaded;
+                clicked => { ProfilesState.import-clicked(); }
+            }
+            Button {
+                icon: "\u{EDE1}";
+                text: @tr("Export…");
+                tier: body.tier;
+                enabled: ProfilesState.ready && ProfilesState.selected-index >= 0;
+                clicked => { ProfilesState.export-clicked(); }
+            }
             Button {
                 icon: "\u{E710}";
                 text: @tr("New profile");

@@ -406,6 +406,7 @@ impl EditState {
         self.cfg.screen.designs.len() - 1
     }
 
+    #[cfg(test)]
     pub fn design_names(&self) -> Vec<String> {
         self.cfg.screen.designs.iter().map(|d| d.name.clone()).collect()
     }
@@ -736,6 +737,68 @@ fn valid_name(cfg: &Config, name: &str, except: Option<&str>) -> Result<String, 
         return Err(format!("\"{name}\" adlı bir profil zaten var"));
     }
     Ok(name.to_string())
+}
+
+fn unique_profile_name(cfg: &Config, raw: &str) -> String {
+    let trimmed = raw.trim();
+    let base: String = if trimmed.is_empty() {
+        crate::i18n::pick("Imported", "导入配置", "İçe aktarılan").into()
+    } else {
+        trimmed.chars().take(PROFILE_NAME_MAX).collect()
+    };
+    if cfg.profile(&base).is_none() {
+        return base;
+    }
+    for n in 2..=9999 {
+        let suffix = format!(" ({n})");
+        let keep = PROFILE_NAME_MAX.saturating_sub(suffix.chars().count());
+        let stem: String = base.chars().take(keep).collect();
+        let candidate = format!("{stem}{suffix}");
+        if cfg.profile(&candidate).is_none() {
+            return candidate;
+        }
+    }
+    base
+}
+
+impl EditState {
+    /// Doğrulanmış profilleri yerel config'e ekler; varsayılan ya da sabit profili değiştirmez
+    /// (boş config'te de `default_profile` boş bırakılır ki donanıma kendiliğinden yazılmasın).
+    pub fn import_profiles(&mut self, incoming: Vec<Profile>) -> Result<Vec<String>, String> {
+        if incoming.is_empty() {
+            return Err(crate::i18n::pick(
+                "No profiles to import",
+                "没有可导入的配置",
+                "İçe aktarılacak profil yok",
+            )
+            .into());
+        }
+        let mut next = self.cfg.clone();
+        if next.profiles.is_empty() {
+            next.default_profile.clear();
+        }
+        let mut added = Vec::with_capacity(incoming.len());
+        for mut p in incoming {
+            let name = unique_profile_name(&next, &p.name);
+            p.name = name.clone();
+            next.profiles.push(p);
+            added.push(name);
+        }
+        let fits = serde_json::to_vec(&crate::ipc::PipeResponse::from_data(Ok(&next)))
+            .is_ok_and(|b| b.len() + 128 <= crate::pipe::MAX_LINE);
+        if !fits {
+            return Err(crate::i18n::pick(
+                "Imported profiles exceed the 64 KiB local IPC limit",
+                "导入后的配置总大小超过 64 KiB 本地通信上限",
+                "İçe aktarılan profiller 64 KiB yerel iletişim sınırını aşıyor",
+            )
+            .into());
+        }
+        self.cfg = next;
+        self.selected = added[0].clone();
+        self.dirty = true;
+        Ok(added)
+    }
 }
 
 /// Yeni profil: `from` verilirse onun kopyası, yoksa varsayılan değerler (tuş ataması yok,
@@ -2026,5 +2089,20 @@ mod tests {
         assert_eq!(st.cfg.profiles[0].x_sensitivity, Some(145));
         assert_eq!(st.cfg.profiles[0].y_sensitivity, Some(75));
         assert_eq!(st.cfg.profiles[0].dpi_stages_y[0], 1250);
+
+        // Sanitized profile TOML export/import deduplicates names and never auto-activates on empty config.
+        let tmp = std::env::temp_dir().join(format!("apexpanel-prof-imp-{}.toml", std::process::id()));
+        crate::config::save_profile_toml(&tmp, &st.cfg.profiles[0]).unwrap();
+        let (loaded_list, warns) = crate::config::load_imported_profiles(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(warns.is_empty(), "{warns:?}");
+        let added = st.import_profiles(loaded_list.clone()).unwrap();
+        assert_eq!(added, vec!["A (2)"]);
+        assert_eq!(st.selected, "A (2)");
+
+        let mut empty_st = EditState::new(Config::default());
+        let added_empty = empty_st.import_profiles(loaded_list).unwrap();
+        assert_eq!(added_empty, vec!["A"]);
+        assert_eq!(empty_st.cfg.default_profile, "", "import into empty config must not set default_profile");
     }
 }

@@ -267,6 +267,91 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
             model::SWITCH_DELAY_RANGE.1 as i32,
         );
     });
+    let s = sh.clone();
+    g.on_export_clicked(move || {
+        s.commit_pending_spin();
+        let Some(prof) = s.state.borrow().profile().cloned() else {
+            return;
+        };
+        let suggested = filedlg::sanitize_suggested_filename(&prof.name, "profile", "toml");
+        let Some(dst) = filedlg::save_toml(filedlg::active_window(), &suggested) else {
+            return;
+        };
+        match crate::config::save_profile_toml(std::path::Path::new(&dst), &prof) {
+            Ok(()) => {
+                let msg = match crate::i18n::locale() {
+                    crate::i18n::Locale::En => {
+                        format!("Exported profile \"{}\" to {dst}", prof.name)
+                    }
+                    crate::i18n::Locale::ZhCn => {
+                        format!("已将配置“{}”导出至 {dst}", prof.name)
+                    }
+                    crate::i18n::Locale::Tr => {
+                        format!("\"{}\" profili dışa aktarıldı: {dst}", prof.name)
+                    }
+                };
+                s.info(msg, false);
+            }
+            Err(e) => s.info(e, true),
+        }
+    });
+    let s = sh.clone();
+    g.on_import_clicked(move || {
+        s.commit_pending_spin();
+        let Some(src) = filedlg::pick_toml(filedlg::active_window()) else {
+            return;
+        };
+        let (profiles, warnings) = match crate::config::load_imported_profiles(std::path::Path::new(&src)) {
+            Ok(v) => v,
+            Err(e) => {
+                s.info(e, true);
+                return;
+            }
+        };
+        let added = match s.state.borrow_mut().import_profiles(profiles) {
+            Ok(names) => names,
+            Err(e) => {
+                s.info(e, true);
+                return;
+            }
+        };
+        if let Some(win) = s.win.upgrade() {
+            keys_page::reset_transient(&win);
+        }
+        s.refresh_all();
+        let base = if added.len() == 1 {
+            let n = &added[0];
+            match crate::i18n::locale() {
+                crate::i18n::Locale::En => {
+                    format!("Imported profile \"{n}\" locally. Click \"Apply to mouse\" to activate it.")
+                }
+                crate::i18n::Locale::ZhCn => {
+                    format!("已导入配置“{n}”（仅保存在本地，点击“应用到鼠标”后生效）。")
+                }
+                crate::i18n::Locale::Tr => {
+                    format!("\"{n}\" profili yerel olarak içe aktarıldı. Etkinleştirmek için \"Fareye uygula\"ya tıklayın.")
+                }
+            }
+        } else {
+            let count = added.len();
+            match crate::i18n::locale() {
+                crate::i18n::Locale::En => {
+                    format!("Imported {count} profiles locally. Click \"Apply to mouse\" to activate one.")
+                }
+                crate::i18n::Locale::ZhCn => {
+                    format!("已在本地导入 {count} 个配置（点击“应用到鼠标”后生效）。")
+                }
+                crate::i18n::Locale::Tr => {
+                    format!("{count} profil yerel olarak içe aktarıldı. Etkinleştirmek için \"Fareye uygula\"ya tıklayın.")
+                }
+            }
+        };
+        if warnings.is_empty() {
+            s.info(base, false);
+        } else {
+            s.info(format!("{base} {}", warnings.join(" · ")), false);
+        }
+    });
 }
 
 /// Seçili ya da adı verilen profili hemen fareye uygular; kaydedilmemiş değişiklik varsa engeller.
