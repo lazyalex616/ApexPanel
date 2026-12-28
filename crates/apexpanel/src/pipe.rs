@@ -38,8 +38,12 @@ pub enum Line {
 /// `buf`, önceki okumalardan kalan baytları tutar (bağlantı başına bir tane).
 pub fn read_line<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> Line {
     let mut chunk = [0u8; CHUNK];
+    // Only the suffix added by the last read can contain a new delimiter.
+    // Start at zero on each call: the previous read may have returned two lines.
+    let mut scanned = 0;
     loop {
-        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+        if let Some(offset) = buf[scanned..].iter().position(|&b| b == b'\n') {
+            let pos = scanned + offset;
             if pos > MAX_LINE {
                 return Line::TooLong;
             }
@@ -53,6 +57,7 @@ pub fn read_line<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> Line {
         if buf.len() > MAX_LINE {
             return Line::TooLong;
         }
+        scanned = buf.len();
         match r.read(&mut chunk) {
             Ok(0) | Err(_) => return Line::Eof,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
@@ -266,6 +271,35 @@ mod tests {
     use super::*;
     use crate::ipc::StatusData;
     use std::io::{BufRead, BufReader, Cursor};
+
+    #[test]
+    fn fragments_complete_an_existing_prefix_and_leave_following_lines_intact() {
+        let mut buf = b"first\nsec".to_vec();
+        let mut reader = Cursor::new(b"ond\n\nlast\npartial");
+        for expected in ["first", "second", "", "last"] {
+            let Line::Got(line) = read_line(&mut reader, &mut buf) else {
+                panic!("expected a complete line");
+            };
+            assert_eq!(line, expected.as_bytes());
+        }
+        assert!(matches!(read_line(&mut reader, &mut buf), Line::Eof));
+        assert_eq!(buf, b"partial");
+    }
+
+    #[test]
+    fn fragmented_line_limit_includes_the_already_scanned_prefix() {
+        for (extra, accepted) in [(0, true), (1, false)] {
+            let mut buf = vec![b'x'; MAX_LINE - 1];
+            let mut rest = vec![b'y'; 1 + extra];
+            rest.push(b'\n');
+            let result = read_line(&mut Cursor::new(rest), &mut buf);
+            if accepted {
+                assert!(matches!(result, Line::Got(v) if v.len() == MAX_LINE));
+            } else {
+                assert!(matches!(result, Line::TooLong));
+            }
+        }
+    }
 
     #[test]
     fn oversized_line_rejected() {
