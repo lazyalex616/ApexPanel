@@ -384,7 +384,7 @@ export component Segmented {
     accessible-role: combobox;
     accessible-enabled: root.enabled;
     accessible-label: root.label;
-    accessible-value: root.model[root.current-index];
+    accessible-value: root.current-index < 0 ? "" : root.model[root.current-index];
 
     function select(i: int) {
         if (root.enabled && i >= 0 && i < root.model.length && i != root.current-index) {

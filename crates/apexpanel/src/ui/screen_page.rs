@@ -846,22 +846,8 @@ fn default_gif_quality(source_frames: usize) -> GifQuality {
     }
 }
 
-/// GIF seçildiği anda (hesap bitmeden) gösterilecek varsayılan akıcılık: kare sayısını
-/// pikselleri çözmeden okur, analiz bitince geçerli olacak seçimle eşleşir.
-fn initial_gif_quality(path: &Path) -> GifQuality {
-    const MAX_BYTES: u64 = 20 * 1024 * 1024;
-    let ok = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_BYTES);
-    if !ok {
-        return GifQuality::Balanced;
-    }
-    match std::fs::read(path)
-        .ok()
-        .and_then(|data| apex_screen::count_gif_frames(&data).ok())
-    {
-        Some(frames) => default_gif_quality(frames),
-        None => GifQuality::Balanced,
-    }
-}
+// All three choices stay available while the decoder counts frames.
+const QUALITY_PENDING: i32 = -1;
 
 /// GIF süre tahminleri: kaynak içerik dikdörtgeni yerleştirmeye yansıtılır, kareler
 /// çözülmez; ekrandaki sıra `[Hızlı, Dengeli, Tüm kareler]`.
@@ -1231,8 +1217,7 @@ fn choose_gif(sh: &Shell, path: String) {
         offset_y: 0,
     };
     *sh.screen.gif.borrow_mut() = Some(state);
-    // Kare sayısı çözülmeden okunur; hesap bitince geçerli olacak varsayılan baştan görünür.
-    g.set_gif_quality(quality_index(initial_gif_quality(Path::new(&path))));
+    g.set_gif_quality(QUALITY_PENDING);
     g.set_picture_fit(choice_of(fit));
     g.set_picture_zoom(100.0);
     g.set_has_selection(false);
@@ -1383,7 +1368,6 @@ fn apply_gif_event(event: GifEvent) {
                         choose_static_image(&sh, path);
                     }
                     GifDoneAction::Apply => {
-                        let quality = default_gif_quality(analysis.source_frames);
                         {
                             let mut gif = sh.screen.gif.borrow_mut();
                             let Some(s) = gif.as_mut() else {
@@ -1396,8 +1380,11 @@ fn apply_gif_event(event: GifEvent) {
                             s.counts = Some(analysis.counts);
                             s.loading = false;
                         }
-                        win.global::<ScreenState>()
-                            .set_gif_quality(quality_index(quality));
+                        let g = win.global::<ScreenState>();
+                        if g.get_gif_quality() == QUALITY_PENDING {
+                            let quality = default_gif_quality(analysis.source_frames);
+                            g.set_gif_quality(quality_index(quality));
+                        }
                         draw_gif_preview(&sh);
                         sync_send(&sh);
                     }
@@ -2019,34 +2006,52 @@ mod tests {
     }
 
     #[test]
-    fn initial_gif_quality_matches_frame_count_before_decode() {
-        fn make_gif(frames: usize) -> Vec<u8> {
-            let mut b = Vec::new();
-            b.extend_from_slice(b"GIF89a");
-            b.extend_from_slice(&1u16.to_le_bytes());
-            b.extend_from_slice(&1u16.to_le_bytes());
-            b.extend_from_slice(&[0xF0, 0, 0, 0, 0, 0, 255, 255, 255]);
-            for _ in 0..frames {
-                b.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x4C, 0x01, 0]);
-            }
-            b.push(0x3B);
-            b
+    fn analysis_defaults_only_an_untouched_current_selection() {
+        init_test_platform();
+        let win = AppWindow::new().unwrap();
+        let sh = test_shell(&win);
+        set_shell(Some(sh.clone()));
+        let g = win.global::<ScreenState>();
+        g.set_ready(true);
+        win.global::<ShellState>().set_stand(true);
+        for (frames, choice, expected) in [
+            (60, QUALITY_PENDING, 2),
+            (61, QUALITY_PENDING, 1),
+            (60, 1, 1),
+            (61, 2, 2),
+            (60, 0, 0),
+        ] {
+            let old = install_gif(&sh, &win, "a.gif");
+            let gen = install_gif(&sh, &win, "b.gif");
+            g.set_gif_quality(choice);
+            sync_send(&sh);
+            assert!(!g.get_send_enabled());
+            apply_gif_event(GifEvent::First {
+                gen: old,
+                path: "a.gif".into(),
+                image: RgbaImage::new(2, 2),
+            });
+            apply_gif_event(GifEvent::Done {
+                gen: old,
+                path: "a.gif".into(),
+                result: Err("late failure".into()),
+            });
+            assert!(sh.screen.gif.borrow().as_ref().unwrap().first.is_none());
+            assert!(g.get_gif_computing());
+            assert_eq!(g.get_gif_quality(), choice);
+            apply_gif_event(GifEvent::Done {
+                gen,
+                path: "b.gif".into(),
+                result: Ok(apex_screen::GifAnalysis {
+                    source_frames: frames,
+                    ..one_frame_analysis()
+                }),
+            });
+            assert_eq!(g.get_gif_quality(), expected);
+            assert!(!g.get_gif_computing());
+            assert!(g.get_send_enabled());
         }
-        let dir = std::env::temp_dir().join(format!("apx-gif-init-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let short = dir.join("short.gif");
-        let long = dir.join("long.gif");
-        let broken = dir.join("broken.gif");
-        std::fs::write(&short, make_gif(60)).unwrap();
-        std::fs::write(&long, make_gif(61)).unwrap();
-        std::fs::write(&broken, b"not-a-gif").unwrap();
-
-        assert_eq!(initial_gif_quality(&short), GifQuality::Full);
-        assert_eq!(initial_gif_quality(&long), GifQuality::Balanced);
-        assert_eq!(initial_gif_quality(&broken), GifQuality::Balanced);
-        assert_eq!(initial_gif_quality(&dir.join("missing.gif")), GifQuality::Balanced);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        set_shell(None);
     }
 
     #[test]
