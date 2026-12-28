@@ -148,6 +148,9 @@ pub struct StatusData {
     pub dpi_stages: Vec<u32>,
     pub active_stage: u8,
     pub config_broken: bool,
+    /// In-memory hub version. Older hubs omit this field and require polling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_revision: Option<u64>,
     /// Son aygıt/yazma hatası; bir profil başarıyla uygulanınca temizlenir.
     #[serde(default)]
     pub last_error: Option<String>,

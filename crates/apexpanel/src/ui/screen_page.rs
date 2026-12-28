@@ -2200,6 +2200,7 @@ mod tests {
             loading: Cell::new(false),
             saving: Cell::new(false),
             save_gen: Cell::new(0),
+            loaded_revision: Cell::new(None),
             background_running: Cell::new(false),
             status_failed: Cell::new(false),
             active_profile: RefCell::new(String::new()),
@@ -2263,6 +2264,146 @@ mod tests {
             counts: [1, 1, 1],
             source_frames: 1,
         }
+    }
+
+    #[test]
+    fn only_an_accepted_config_response_acknowledges_its_revision() {
+        use crate::ipc::PipeResponse;
+
+        init_test_platform();
+        let win = AppWindow::new().unwrap();
+        let sh = test_shell(&win);
+        sh.loaded.set(true);
+        let request = || {
+            let id = sh.next_id.get();
+            sh.load_config(Some(42));
+            let callback = sh.pending.borrow_mut().remove(&id).unwrap();
+            let sh = sh.clone();
+            move |reply| callback(&sh, reply)
+        };
+        let ok = || Ok(PipeResponse::from_data(Ok(crate::config::Config::default())));
+        request()(Err(ClientError::NoServer));
+        assert_eq!(sh.loaded_revision.get(), None);
+        let stale = request();
+        sh.save_gen.set(1);
+        stale(ok());
+        assert_eq!(sh.loaded_revision.get(), None);
+        let late = request();
+        sh.state.borrow_mut().dirty = true;
+        late(ok());
+        assert_eq!(sh.loaded_revision.get(), None);
+        sh.state.borrow_mut().dirty = false;
+        request()(ok());
+        assert_eq!(sh.loaded_revision.get(), Some(42));
+    }
+
+    #[test]
+    fn unchanged_config_skips_fetch_until_recovery_or_revision_change() {
+        use super::super::needs_config;
+        assert!(needs_config(None, None));
+        assert!(needs_config(Some(7), None));
+        assert!(needs_config(None, Some(7)));
+        assert!(needs_config(Some(7), Some(8)));
+        assert!(!needs_config(Some(7), Some(7)));
+
+        init_test_platform();
+        let win = AppWindow::new().unwrap();
+        let sh = test_shell(&win);
+        sh.loaded.set(true);
+        let status = || StatusData {
+            config_revision: Some(7),
+            ..Default::default()
+        };
+        sh.loaded_revision.set(Some(7));
+        sh.handle_status(Ok(status()));
+        assert!(!sh.loading.get());
+        sh.handle_status(Err(ClientError::NoServer));
+        assert_eq!(sh.loaded_revision.get(), None);
+        sh.state.borrow_mut().dirty = true;
+        sh.handle_status(Ok(status()));
+        assert!(!sh.loading.get());
+        assert_eq!(sh.loaded_revision.get(), None);
+        sh.state.borrow_mut().dirty = false;
+        sh.handle_status(Ok(status()));
+        assert!(sh.loading.get());
+        assert_eq!(sh.loaded_revision.get(), None);
+    }
+
+    #[test]
+    fn store_and_pin_acknowledge_revisions_and_guard_stale_reloads() {
+        use crate::config::{Config, Profile};
+        use crate::ipc::PipeResponse;
+
+        init_test_platform();
+        let win = AppWindow::new().unwrap();
+        let sh = test_shell(&win);
+        let mut cfg = Config::default();
+        for name in ["Varsayılan", "Oyun"] {
+            cfg.profiles.push(Profile {
+                name: name.into(),
+                ..Profile::default()
+            });
+        }
+        *sh.state.borrow_mut() = EditState::new(cfg.clone());
+        sh.loaded.set(true);
+        sh.loaded_revision.set(Some(10));
+
+        // An in-flight GetConfig started before Pin must not overwrite the pinned selection.
+        let load_id = sh.next_id.get();
+        sh.load_config(Some(10));
+        let stale_load = sh.pending.borrow_mut().remove(&load_id).unwrap();
+        sh.loading.set(false);
+
+        sh.accept_pin(Some("Oyun".into()), Some(11));
+        assert_eq!(sh.loaded_revision.get(), Some(11));
+        assert_eq!(
+            sh.state.borrow().cfg.pinned_profile.as_deref(),
+            Some("Oyun")
+        );
+        stale_load(&sh, Ok(PipeResponse::from_data(Ok(cfg.clone()))));
+        assert_eq!(
+            sh.state.borrow().cfg.pinned_profile.as_deref(),
+            Some("Oyun"),
+            "stale GetConfig before Pin must be rejected"
+        );
+        assert_eq!(sh.loaded_revision.get(), Some(11));
+
+        // Repeat identical pin keeps the same revision without forcing GetConfig.
+        sh.accept_pin(Some("Oyun".into()), Some(11));
+        assert_eq!(sh.loaded_revision.get(), Some(11));
+        sh.handle_status(Ok(StatusData {
+            config_revision: Some(11),
+            pinned: Some("Oyun".into()),
+            ..Default::default()
+        }));
+        assert!(!sh.loading.get());
+
+        // If an intervening hub edit jumped a revision (11 -> 13), force a full GetConfig reload.
+        sh.accept_pin(None, Some(13));
+        assert_eq!(sh.loaded_revision.get(), None);
+
+        // SetConfig responses advance loaded_revision directly so the next Status poll stays idle.
+        sh.state.borrow_mut().set_switch_delay(750);
+        let save_id = sh.next_id.get();
+        sh.save();
+        let save_cb = sh.pending.borrow_mut().remove(&save_id).unwrap();
+        let mut saved_cfg = sh.state.borrow().cfg.clone();
+        saved_cfg.pinned_profile = None;
+        save_cb(
+            &sh,
+            Ok(PipeResponse::ok(serde_json::json!({
+                "config": &saved_cfg,
+                "warnings": [],
+                "config_revision": 14_u64,
+            }))),
+        );
+        assert_eq!(sh.loaded_revision.get(), Some(14));
+        sh.handle_status(Ok(StatusData {
+            config_revision: Some(14),
+            pinned: None,
+            ..Default::default()
+        }));
+        assert!(!sh.loading.get());
     }
 
     #[test]

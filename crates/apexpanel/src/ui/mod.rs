@@ -95,6 +95,7 @@ pub struct Shell {
     /// Her başarılı kayıtta artar: uçuştaki bir `get_config` cevabı, kayıttan önce istendiyse
     /// eskimiştir ve atılır.
     save_gen: Cell<u64>,
+    loaded_revision: Cell<Option<u64>>,
     /// Arka plan parçasının çalışıp çalışmadığı (son durum cevabına göre).
     background_running: Cell<bool>,
     /// Son durum sorgusu hatayla sonuçlandı mı (Ok'a dönüşte ekran durumunu hemen eşitlemek için).
@@ -127,6 +128,10 @@ pub struct Shell {
     pending_threshold: Cell<Option<i32>>,
     /// "Ekran" sayfasının geçici durumu.
     screen: screen_page::View,
+}
+
+fn needs_config(loaded: Option<u64>, advertised: Option<u64>) -> bool {
+    advertised.is_none() || loaded != advertised
 }
 
 impl Shell {
@@ -536,6 +541,7 @@ impl Shell {
             Ok(_) => self.status_failed.replace(false),
             Err(_) => {
                 self.status_failed.set(true);
+                self.loaded_revision.set(None);
                 false
             }
         };
@@ -614,16 +620,17 @@ impl Shell {
             }
             Err(_) => screen_page::sync_send(self),
         }
-        if running {
-            self.load_config();
+        if let Ok(status) = r {
+            let pin_changed = self.state.borrow().saved.pinned_profile != status.pinned;
+            if pin_changed || needs_config(self.loaded_revision.get(), status.config_revision) {
+                self.load_config(status.config_revision);
+            }
         }
     }
 
-    /// Config'i arka plandan çeker: açılışta (ya da arka plan geç gelirse) ilk kez, sonra her durum
-    /// yoklamasında; böylece tepsiden sabitleme, açılışta başlatma, yeni oluşan profiller ve yedek
-    /// yolu gibi arka plan değişiklikleri yansır. Kullanıcı düzenlemişse (`dirty`) ya da kayıt
-    /// sürüyorsa atlanır; kayıttan önce istenmiş eski cevap atılır.
-    fn load_config(self: &Rc<Self>) {
+    /// Remember only a version whose response was consumed. A skipped request,
+    /// failed read or intervening edit must leave the next poll eligible to retry.
+    fn load_config(self: &Rc<Self>, revision: Option<u64>) {
         if self.loading.get() || self.saving.get() {
             return;
         }
@@ -640,9 +647,10 @@ impl Shell {
                     .map_err(|e| format!("Ayarlar çözülemedi: {e}"))
             }) {
                 Ok(cfg) => {
-                    if sh.saving.get() || sh.save_gen.get() != gen {
+                    if sh.saving.get() || sh.save_gen.get() != gen || sh.state.borrow().dirty {
                         return;
                     }
+                    sh.loaded_revision.set(revision);
                     if !sh.loaded.get() {
                         *sh.state.borrow_mut() = EditState::new(cfg);
                         sh.loaded.set(true);
@@ -716,6 +724,26 @@ impl Shell {
         );
     }
 
+    /// Apply a confirmed `pin` reply, invalidate older in-flight `GetConfig`
+    /// reads, and advance `loaded_revision` only when no intervening hub edit was missed.
+    pub(super) fn accept_pin(&self, sent: Option<String>, advertised: Option<u64>) {
+        self.save_gen.set(self.save_gen.get() + 1);
+        let dirty = {
+            let mut st = self.state.borrow_mut();
+            st.apply_pin(sent);
+            st.dirty
+        };
+        let next = if dirty {
+            None
+        } else {
+            match (self.loaded_revision.get(), advertised) {
+                (Some(cur), Some(adv)) if cur == adv || cur.wrapping_add(1) == adv => Some(adv),
+                _ => None,
+            }
+        };
+        self.loaded_revision.set(next);
+    }
+
     /// `set_config` gönderir; `apply` dönen config'i yerel duruma işler.
     fn store(
         self: &Rc<Self>,
@@ -760,7 +788,9 @@ impl Shell {
                             .and_then(|c| serde_json::from_value(c.clone()).ok())
                         {
                             Some(returned) => {
+                                let rev = d.get("config_revision").and_then(|v| v.as_u64());
                                 apply(&mut sh.state.borrow_mut(), returned);
+                                sh.loaded_revision.set(rev);
                                 sh.seen.replace(None);
                                 sh.set_apply(sh.applied_or_unsaved());
                                 sh.refresh_all();
@@ -959,6 +989,7 @@ pub fn run() -> i32 {
         loading: Cell::new(false),
         saving: Cell::new(false),
         save_gen: Cell::new(0),
+        loaded_revision: Cell::new(None),
         background_running: Cell::new(false),
         status_failed: Cell::new(false),
         active_profile: RefCell::new(String::new()),
@@ -1011,7 +1042,7 @@ pub fn run() -> i32 {
     shell.request(PipeRequest::Status, |sh, res| {
         sh.handle_status(bridge::status_from(res));
     });
-    shell.load_config();
+    shell.load_config(None);
 
     // Bu pencerede kapatma iptal edilmez: close-requested hem event loop'u bitirir hem
     // bekçiyi başlatır; pencere yalnızca gizlenip süreç takılı kalmaz.
