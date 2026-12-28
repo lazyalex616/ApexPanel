@@ -210,8 +210,9 @@ fn disable_resize(win: &SetupWindow) {
 }
 
 fn refresh_driver(s: &SetupState<'_>) {
-    let running = guard::original_driver_running();
-    let leftover = running && guard::leftover_helper_only();
+    let state = guard::driver_state();
+    let running = state != guard::DriverState::Clear;
+    let leftover = state == guard::DriverState::LegacyOnly;
     s.set_driver_running(running);
     s.set_driver_leftover(leftover);
     if !running {
