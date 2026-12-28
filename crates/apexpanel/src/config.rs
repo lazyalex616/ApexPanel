@@ -288,6 +288,24 @@ impl Config {
         })
     }
 
+    /// Keep the live pin consistent with the last successful atomic replacement.
+    pub fn save_pin(&mut self, path: &Path, name: Option<String>) -> Result<(), String> {
+        if let Some(n) = &name {
+            if self.profile(n).is_none() {
+                return Err(format!("Profil bulunamadı: {n}"));
+            }
+        }
+        if self.pinned_profile == name {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut self.pinned_profile, name);
+        if let Err(e) = self.save(path) {
+            self.pinned_profile = previous;
+            return Err(format!("Ayarlar kaydedilemedi: {e}"));
+        }
+        Ok(())
+    }
+
     /// Geçersiz değerleri kırpar; yapılan düzeltmeleri Türkçe uyarı olarak döndürür.
     pub fn sanitize(&mut self) -> Vec<String> {
         let mut w = Vec::new();
@@ -459,6 +477,34 @@ mod tests {
         assert!(!Config::load(&path).0.wired_write);
         std::fs::write(&path, "wired-write = true\n").unwrap();
         assert!(Config::load(&path).0.wired_write);
+    }
+
+    #[test]
+    fn pin_changes_survive_reload_and_failed_writes_restore_the_previous_pin() {
+        let t = TmpDir::new("pin");
+        let path = t.0.join("config.toml");
+        let mut cfg = Config::default();
+        for name in ["A", "B"] {
+            cfg.profiles.push(Profile {
+                name: name.into(),
+                ..Profile::default()
+            });
+        }
+        cfg.save_pin(&path, Some("A".into())).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        // A directory at the staging path forces a write error on every platform.
+        let blocker = path.with_extension("toml.tmp");
+        std::fs::create_dir(&blocker).unwrap();
+        cfg.save_pin(&path, Some("A".into())).unwrap();
+        for next in [Some("missing".into()), Some("B".into()), None] {
+            assert!(cfg.save_pin(&path, next).is_err());
+            assert_eq!(cfg.pinned_profile.as_deref(), Some("A"));
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+            assert_eq!(Config::load(&path).0.pinned_profile, cfg.pinned_profile);
+        }
+        std::fs::remove_dir(blocker).unwrap();
+        cfg.save_pin(&path, None).unwrap();
+        assert!(Config::load(&path).0.pinned_profile.is_none());
     }
 
     #[test]

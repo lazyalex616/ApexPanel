@@ -326,6 +326,21 @@ impl Hub {
         }
     }
 
+    fn pin(&mut self, name: Option<String>) -> Result<(), String> {
+        if self.config_broken {
+            return Err("Ayar dosyası bozuk; profil sabitlenemedi.".into());
+        }
+        self.cfg.save_pin(&self.cfg_path, name)?;
+        self.evaluate_foreground();
+        Ok(())
+    }
+
+    fn pin_from_tray(&mut self, name: Option<String>) {
+        if let Err(e) = self.pin(name) {
+            tray::notify(self.hwnd, "ApexPanel", &e);
+        }
+    }
+
     /// Öne gelen pencereye göre profili seçer; etkinden farklıysa işçiye iletir.
     fn evaluate_foreground(&mut self) {
         let exe = foreground::foreground_exe();
@@ -568,16 +583,9 @@ impl Hub {
                     PipeResponse::ok_empty()
                 }
             }
-            PipeRequest::Pin { name } => match name {
-                Some(n) if self.cfg.profile(&n).is_none() => {
-                    PipeResponse::err(format!("Profil bulunamadı: {n}"))
-                }
-                name => {
-                    self.cfg.pinned_profile = name;
-                    self.save_config();
-                    self.evaluate_foreground();
-                    PipeResponse::ok_empty()
-                }
+            PipeRequest::Pin { name } => match self.pin(name) {
+                Ok(()) => PipeResponse::ok_empty(),
+                Err(e) => PipeResponse::err(e),
             },
             PipeRequest::KillHelper => match guard::terminate_helpers() {
                 Ok(()) => {
@@ -745,18 +753,11 @@ impl Hub {
             tray::MenuChoice::Settings => self.open_settings(),
             tray::MenuChoice::Profile(i) => {
                 // Menü açıkken ayarlar değişmiş olabilir: seçim, menünün ad listesinden çözülür.
-                let name = names.get(i).filter(|n| self.cfg.profile(n).is_some());
-                if let Some(name) = name {
-                    self.cfg.pinned_profile = Some(name.clone());
-                    self.save_config();
-                    self.evaluate_foreground();
+                if let Some(name) = names.get(i) {
+                    self.pin_from_tray(Some(name.clone()));
                 }
             }
-            tray::MenuChoice::Auto => {
-                self.cfg.pinned_profile = None;
-                self.save_config();
-                self.evaluate_foreground();
-            }
+            tray::MenuChoice::Auto => self.pin_from_tray(None),
             tray::MenuChoice::Autostart => {
                 let want = !self.cfg.autostart;
                 if self.exe.as_os_str().is_empty() {
