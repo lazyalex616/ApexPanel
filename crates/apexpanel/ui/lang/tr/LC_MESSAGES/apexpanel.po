@@ -141,12 +141,6 @@ msgstr "Düzey {} DPI"
 msgid "Disabled"
 msgstr "Kapalı"
 
-msgid "Stage {}: remove"
-msgstr "Düzey {}: sil"
-
-msgid "Stage {}: enable"
-msgstr "Düzey {}: etkinleştir"
-
 msgid "Add stage"
 msgstr "Düzey ekle"
 

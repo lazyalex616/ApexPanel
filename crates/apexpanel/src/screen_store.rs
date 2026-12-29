@@ -120,7 +120,16 @@ pub fn import_images(dir: &Path, designs: &mut [Design]) -> Vec<String> {
     let mut warnings = Vec::new();
     let mut import = |path: &mut String, crisp: bool| {
         let src = Path::new(path.as_str());
-        if path.is_empty() || src.starts_with(dir) || !src.is_file() {
+        if path.is_empty() {
+            return;
+        }
+        if src.starts_with(dir) {
+            if let Some(switched) = resolve_cached_variant(dir, src, crisp) {
+                *path = switched.to_string_lossy().into_owned();
+            }
+            return;
+        }
+        if !src.is_file() {
             return;
         }
         match copy_image(dir, src, crisp) {
@@ -147,8 +156,95 @@ pub fn import_images(dir: &Path, designs: &mut [Design]) -> Vec<String> {
     warnings
 }
 
+fn cached_hash_stem(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix("img-")?;
+    let hex = rest
+        .strip_suffix("-crisp.png")
+        .or_else(|| rest.strip_suffix(".png"))?;
+    (hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
+fn find_preserved_source(dir: &Path, hex: &str) -> Option<PathBuf> {
+    for ext in ["png", "jpg", "jpeg"] {
+        let p = dir.join(format!("img-{hex}-src.{ext}"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn write_scaled_variant(
+    img: &image::RgbaImage,
+    dst: &Path,
+    crisp: bool,
+) -> io::Result<()> {
+    let (w, h) = (img.width(), img.height());
+    let edge = w.max(h);
+    let fit = |v: u32| (v * MAX_COPY_EDGE / edge).max(1);
+    let scaled = if crisp {
+        image::imageops::resize(img, fit(w), fit(h), image::imageops::FilterType::Nearest)
+    } else {
+        image::imageops::thumbnail(img, fit(w), fit(h))
+    };
+    scaled
+        .save_with_format(dst, image::ImageFormat::Png)
+        .map_err(io::Error::other)
+}
+
+/// Switches a cached `screen/img-<hash>[-crisp].png` path between smooth and crisp variants,
+/// regenerating from the preserved validated `img-<hash>-src.<ext>` when available.
+pub fn resolve_cached_variant(dir: &Path, current: &Path, crisp: bool) -> Option<PathBuf> {
+    let hex = cached_hash_stem(current)?;
+    let want = if crisp {
+        dir.join(format!("img-{hex}-crisp.png"))
+    } else {
+        dir.join(format!("img-{hex}.png"))
+    };
+    if want == current && want.is_file() {
+        return None;
+    }
+    if want.is_file() {
+        return Some(want);
+    }
+    let src = find_preserved_source(dir, hex)?;
+    let img = apex_screen::load_image(&src).ok()?;
+    let (w, h) = img.dimensions();
+    if w.max(h) <= MAX_COPY_EDGE {
+        return Some(src);
+    }
+    write_scaled_variant(&img, &want, crisp).ok()?;
+    Some(want)
+}
+
+/// Detects an older `img-<hash>.png` smooth thumbnail created before `-src` preservation existed,
+/// where turning `crisp` on cannot recover sharp pixels without re-picking the original file.
+pub fn is_irreversible_smooth_cache(path: &Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if name.ends_with("-crisp.png") {
+        return false;
+    }
+    let Some(hex) = cached_hash_stem(path) else {
+        return false;
+    };
+    if dir.join(format!("img-{hex}-crisp.png")).is_file()
+        || find_preserved_source(dir, hex).is_some()
+    {
+        return false;
+    }
+    apex_screen::image_dimensions(path)
+        .is_ok_and(|(w, h)| w.max(h) == MAX_COPY_EDGE)
+}
+
 /// Yalnızca png/jpg/gif uzantılı ve 20 MB'ı aşmayan dosya kopyalanır (`None`: atlandı).
-/// GIF dışındaki büyük resim `MAX_COPY_EDGE`'e küçültülüp PNG kaydedilir (`crisp` açıksa en yakın komşu).
+/// GIF dışındaki büyük resim `MAX_COPY_EDGE`'e küçültülüp PNG kaydedilir (`crisp` açıksa en yakın komşu)
+/// ve doğrulanmış kaynak `img-<hash>-src.<ext>` olarak saklanır ki sonradan keskin/yumuşak geçişi yapılabilsin.
 fn copy_image(dir: &Path, src: &Path, crisp: bool) -> io::Result<Option<PathBuf>> {
     let ext = src
         .extension()
@@ -162,38 +258,32 @@ fn copy_image(dir: &Path, src: &Path, crisp: bool) -> io::Result<Option<PathBuf>
     }
     let data = std::fs::read(src)?;
     let hash = fnv(&data);
-    let dst = dir.join(format!("img-{hash:016x}.{ext}"));
+    let hex = format!("{hash:016x}");
+    let dst = dir.join(format!("img-{hex}.{ext}"));
     std::fs::create_dir_all(dir)?;
     if ext != "gif" {
         let png = if crisp {
-            dir.join(format!("img-{hash:016x}-crisp.png"))
+            dir.join(format!("img-{hex}-crisp.png"))
         } else {
             dst.with_extension("png")
         };
-        if png.is_file() {
-            return Ok(Some(png));
-        }
         // Çözülemeyen dosya aynen kopyalanır (çizim uyarır).
         if let Ok(img) = apex_screen::load_image(src) {
             let (w, h) = img.dimensions();
             let edge = w.max(h);
             if edge > MAX_COPY_EDGE {
-                let fit = |v: u32| (v * MAX_COPY_EDGE / edge).max(1);
-                let scaled = if crisp {
-                    image::imageops::resize(
-                        &img,
-                        fit(w),
-                        fit(h),
-                        image::imageops::FilterType::Nearest,
-                    )
-                } else {
-                    image::imageops::thumbnail(&img, fit(w), fit(h))
-                };
-                scaled
-                    .save_with_format(&png, image::ImageFormat::Png)
-                    .map_err(io::Error::other)?;
+                let preserved = dir.join(format!("img-{hex}-src.{ext}"));
+                if !preserved.is_file() {
+                    std::fs::write(&preserved, &data)?;
+                }
+                if !png.is_file() {
+                    write_scaled_variant(&img, &png, crisp)?;
+                }
                 return Ok(Some(png));
             }
+        }
+        if png.is_file() {
+            return Ok(Some(png));
         }
     }
     if dst.is_file() {
@@ -1199,5 +1289,53 @@ mod tests {
         assert!(copy.starts_with(&store));
         assert_eq!(std::fs::read(copy).unwrap(), b"veri");
         assert_eq!(designs[0].background.image.as_deref(), Some("yok.png"));
+    }
+
+    #[test]
+    fn neon_fork_p1_6_smooth_save_reopen_then_crisp_recovers_sharp_qr() {
+        let t = Tmp::new("smooth-reopen-crisp");
+        let src = t.0.join("buyuk_qr.png");
+        let mut qr = image::RgbaImage::new(1500, 500);
+        for (x, y, px) in qr.enumerate_pixels_mut() {
+            let c = if ((x / 25) + (y / 25)) % 2 == 0 { 0 } else { 255 };
+            *px = image::Rgba([c, c, c, 255]);
+        }
+        qr.save(&src).unwrap();
+
+        let store = t.0.join("screen");
+        let mut designs = vec![Design {
+            name: "QR".into(),
+            background: apex_screen::Background {
+                image: Some(src.to_string_lossy().into_owned()),
+                crisp: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        assert!(import_images(&store, &mut designs).is_empty());
+        // Original external file is gone; user reopens saved config and enables crisp QR.
+        std::fs::remove_file(&src).unwrap();
+        designs[0].background.crisp = true;
+        assert!(import_images(&store, &mut designs).is_empty());
+
+        let reopened_path = PathBuf::from(designs[0].background.image.as_deref().unwrap());
+        let crisp_img = apex_screen::load_image(&reopened_path).unwrap();
+        assert!(
+            crisp_img
+                .pixels()
+                .all(|p| p.0 == [0, 0, 0, 255] || p.0 == [255, 255, 255, 255]),
+            "smooth save -> reopen -> crisp must recover sharp binary QR pixels instead of keeping preblurred thumbnail"
+        );
+        assert!(
+            !is_irreversible_smooth_cache(&reopened_path),
+            "cache with preserved -src must not flag irreversible"
+        );
+
+        // Legacy irreversible smooth cache (1024-px thumbnail with no -src or -crisp sibling) is detected for re-pick hint.
+        let legacy_dir = t.0.join("legacy_screen");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_thumb = legacy_dir.join("img-0123456789abcdef.png");
+        image::RgbaImage::new(1024, 341).save(&legacy_thumb).unwrap();
+        assert!(is_irreversible_smooth_cache(&legacy_thumb));
     }
 }

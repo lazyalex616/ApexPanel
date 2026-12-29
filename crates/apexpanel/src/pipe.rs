@@ -460,4 +460,89 @@ mod tests {
         assert!(resp.ok);
         srv.stop();
     }
+
+    #[test]
+    fn neon_slow_local_pipe_ipc_latency_and_large_config_roundtrip() {
+        use crate::config::{Config, GameBinding, Profile};
+        use std::io::BufRead;
+
+        let mut big = Config::default();
+        for i in 0..100 {
+            big.profiles.push(Profile {
+                name: format!("Profil-{i:03}"),
+                dpi_stages: vec![0, 800, 1200, 1600, 0, 0, 0, 0],
+                xy_dpi: Some(true),
+                dpi_stages_y: vec![0, 0, 1400, 0, 0, 0, 0, 0],
+                stage_colors: vec![[10, 20, 30]; 4],
+                stage_color_mask: Some(0b0000_0100),
+                active_stage: 2,
+                ..Profile::default()
+            });
+            big.games.push(GameBinding {
+                exe: format!("game_{i:03}.exe"),
+                profile: format!("Profil-{i:03}"),
+            });
+        }
+        let mut req_bytes = serde_json::to_vec(&PipeRequest::SetConfig {
+            config: Box::new(big.clone()),
+        })
+        .unwrap();
+        req_bytes.push(b'\n');
+        assert!(req_bytes.len() > 25_000 && req_bytes.len() < MAX_LINE);
+
+        let name = format!(r"\\.\pipe\ApexPanel-slow-ipc-{}", std::process::id());
+        let mut srv = spawn(&name, |req| match req {
+            PipeRequest::SetConfig { config } => PipeResponse::ok(serde_json::json!({
+                "config": config,
+                "warnings": [],
+                "config_revision": 9
+            })),
+            _ => PipeResponse::ok_empty(),
+        })
+        .unwrap();
+
+        let mut f = (0..50)
+            .find_map(|_| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&name)
+                    .ok()
+                    .or_else(|| {
+                        std::thread::sleep(Duration::from_millis(10));
+                        None
+                    })
+            })
+            .unwrap();
+
+        let mut samples_us = Vec::with_capacity(12);
+        for _ in 0..12 {
+            let t0 = std::time::Instant::now();
+            for (idx, chunk) in req_bytes.chunks(512).enumerate() {
+                f.write_all(chunk).unwrap();
+                if idx % 16 == 0 {
+                    // Simulate slow / scheduled local IPC writer bursts.
+                    std::thread::yield_now();
+                }
+            }
+            let mut line = String::new();
+            let mut reader = BufReader::new(&mut f);
+            reader.read_line(&mut line).unwrap();
+            samples_us.push(t0.elapsed().as_micros() as u64);
+            let resp: PipeResponse = serde_json::from_str(line.trim_end()).unwrap();
+            assert!(resp.ok);
+            assert_eq!(resp.data.unwrap()["config_revision"], 9);
+        }
+        samples_us.sort_unstable();
+        let median_us = samples_us[samples_us.len() / 2];
+        let p95_us = samples_us[(samples_us.len() * 95) / 100];
+        println!(
+            "MEASURED_SLOW_LOCAL_PIPE_IPC bytes={} samples={} median_us={} p95_us={}",
+            req_bytes.len(),
+            samples_us.len(),
+            median_us,
+            p95_us
+        );
+        srv.stop();
+    }
 }

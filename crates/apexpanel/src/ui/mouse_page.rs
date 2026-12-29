@@ -43,8 +43,10 @@ pub(super) fn change_named(sh: &Shell, name: &str, f: impl FnOnce(&mut Profile))
 /// `read_mouse` cevabını (profil JSON'u) seçili profile işler; ad ve tuş atamalarına dokunmaz.
 fn fill_from_mouse(p: &mut Profile, m: Profile) {
     p.dpi_stages = m.dpi_stages;
+    p.xy_dpi = m.xy_dpi;
     p.dpi_stages_y = m.dpi_stages_y;
     p.stage_colors = m.stage_colors;
+    p.stage_color_mask = m.stage_color_mask;
     p.active_stage = m.active_stage;
     p.report_rate_hz = m.report_rate_hz;
     p.debounce_ms = m.debounce_ms;
@@ -58,8 +60,10 @@ fn fill_from_mouse(p: &mut Profile, m: Profile) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MouseSnapshot {
     dpi_stages: Vec<u32>,
+    xy_dpi: Option<bool>,
     dpi_stages_y: Vec<u32>,
     stage_colors: Vec<[u8; 3]>,
+    stage_color_mask: Option<u8>,
     active_stage: u8,
     report_rate_hz: u32,
     debounce_ms: u8,
@@ -74,8 +78,10 @@ impl MouseSnapshot {
     fn from_profile(p: &Profile) -> Self {
         Self {
             dpi_stages: p.dpi_stages.clone(),
+            xy_dpi: p.xy_dpi,
             dpi_stages_y: p.dpi_stages_y.clone(),
             stage_colors: p.stage_colors.clone(),
+            stage_color_mask: p.stage_color_mask,
             active_stage: p.active_stage,
             report_rate_hz: p.report_rate_hz,
             debounce_ms: p.debounce_ms,
@@ -171,27 +177,10 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
         });
     });
     let s = sh.clone();
-    g.on_stage_enabled(move |i| {
-        s.commit_pending_spin();
-        let idx = i.max(0) as usize;
-        change(&s, |p| model::enable_stage(p, idx));
-    });
-    let s = sh.clone();
     g.on_stage_added(move || {
         s.commit_pending_spin();
         let mut err = None;
         change(&s, |p| err = model::add_stage(p).err());
-        if let Some(e) = err {
-            s.info(e, true);
-        }
-    });
-    let s = sh.clone();
-    g.on_stage_removed(move |i| {
-        s.commit_pending_spin();
-        let mut err = None;
-        change(&s, |p| {
-            err = model::remove_stage(p, i.max(0) as usize).err()
-        });
         if let Some(e) = err {
             s.info(e, true);
         }
@@ -482,8 +471,10 @@ pub fn refresh(win: &AppWindow, loaded: bool, names: &[String], selected: &str, 
     let p = p.unwrap_or(&default);
     let stages: &[u32] = if names.is_empty() { &[] } else { &p.dpi_stages };
     let enabled_n = apex_proto::enabled_stage_count(stages);
-    let eff_y = p.effective_stages_y();
-    g.set_xy_dpi(eff_y.is_some());
+    let xy_on = p.is_xy_dpi_independent();
+    let eff_y = xy_on.then(|| p.effective_stages_y()).flatten();
+    let col_mask = p.effective_color_mask();
+    g.set_xy_dpi(xy_on);
     if g.get_color_stage() >= stages.len() as i32
         || usize::try_from(g.get_color_stage())
             .ok()
@@ -505,11 +496,14 @@ pub fn refresh(win: &AppWindow, loaded: bool, names: &[String], selected: &str, 
                 .and_then(|ys| ys.get(i).copied())
                 .filter(|&y| y != 0)
                 .unwrap_or(shown_x);
-            let rgb = p
-                .stage_colors
-                .get(i)
-                .copied()
-                .unwrap_or_else(|| apex_proto::DEFAULT_STAGE_COLORS[i]);
+            let rgb = if (col_mask & (1u8 << i)) != 0 {
+                p.stage_colors
+                    .get(i)
+                    .copied()
+                    .unwrap_or(apex_proto::DEFAULT_STAGE_COLORS[i])
+            } else {
+                apex_proto::DEFAULT_STAGE_COLORS[i]
+            };
             StageRow {
                 dpi: shown_x as i32,
                 dpi_y: shown_y as i32,
@@ -623,8 +617,10 @@ mod tests {
         let incoming = Profile {
             name: "Farklı".into(),
             dpi_stages: vec![400, 3200],
+            xy_dpi: Some(true),
             dpi_stages_y: vec![0, 3600],
             stage_colors: vec![[1, 2, 3], [4, 5, 6]],
+            stage_color_mask: None,
             active_stage: 0,
             report_rate_hz: 4000,
             debounce_ms: 2,

@@ -2703,4 +2703,224 @@ mod tests {
             "stale initial ReadMouse reply must not overwrite newly created Oyun profile"
         );
     }
+
+    #[test]
+    fn neon_fork_p0_2_stage_toggle_slint_pointer_keyboard_last_stage_reread_and_profile_switch() {
+        use crate::config::{Config, Profile};
+        use slint::platform::{PointerEventButton, WindowEvent};
+
+        init_test_platform();
+        let win = AppWindow::new().unwrap();
+        let pipe = format!(r"\\.\pipe\apexpanel-neon-p02-{}", std::process::id());
+        let sh = Rc::new(Shell {
+            win: win.as_weak(),
+            bridge: bridge::Bridge::start(pipe, |_| {}),
+            state: RefCell::new(model::EditState::new(Config {
+                profiles: vec![
+                    Profile {
+                        name: "Varsayılan".into(),
+                        dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+                        active_stage: 2,
+                        ..Profile::default()
+                    },
+                    Profile {
+                        name: "Oyun".into(),
+                        dpi_stages: vec![0, 1200, 1600, 0, 0, 0, 0, 0],
+                        active_stage: 1,
+                        ..Profile::default()
+                    },
+                ],
+                ..Config::default()
+            })),
+            loaded: Cell::new(true),
+            loading: Cell::new(false),
+            saving: Cell::new(false),
+            awaiting_device: Cell::new(false),
+            save_gen: Cell::new(0),
+            loaded_revision: Cell::new(None),
+            background_running: Cell::new(true),
+            status_failed: Cell::new(false),
+            active_profile: RefCell::new("Varsayılan".into()),
+            pending: RefCell::new(HashMap::new()),
+            next_id: Cell::new(1),
+            debounce: slint::Timer::default(),
+            seen: RefCell::new(None),
+            inflight: RefCell::new(None),
+            apply: RefCell::new(view::Apply::Idle),
+            banner: RefCell::new((String::new(), false, false)),
+            hub_error: RefCell::new(None),
+            dismissed_hub: RefCell::new(None),
+            last_status: RefCell::new(None),
+            last_conn: RefCell::new(view::conn_view(&Err(ClientError::NoServer))),
+            pending_spin: RefCell::new(None),
+            pending_threshold: Cell::new(None),
+            screen: Default::default(),
+        });
+        sh.install(&win);
+        overview_page::install(&sh, &win);
+        mouse_page::install(&sh, &win);
+        keys_page::install(&sh, &win);
+        profiles_page::install(&sh, &win);
+        battery_page::install(&sh, &win);
+        about_page::install(&sh, &win);
+        win.show().unwrap();
+        TEST_WIN.with(|w| {
+            if let Some(sw) = w.borrow().as_ref() {
+                sw.set_size(slint::PhysicalSize::new(1046, 552));
+            }
+        });
+        win.global::<ShellState>().set_page(1);
+        sh.refresh_all();
+
+        // Find vertical bands of checked toggle tracks (both active Theme.accent and locked last-stage
+        // Theme.accent.with-alpha(0.4) have R - B > 35, whereas unchecked Theme.track is neutral R - B < 20).
+        let find_checked_toggle_bands = || -> Vec<(f32, f32)> {
+            let img = super::test_platform::render_rgba(1046, 552);
+            let mut bands = Vec::new();
+            let mut in_band: Option<(u32, u32, u32, u32)> = None;
+            for y in 180..520 {
+                let mut row_xs = Vec::new();
+                for x in 920..1015 {
+                    let p = img.get_pixel(x, y).0;
+                    if p[0].saturating_sub(p[2]) > 35 && p[0] > 175 {
+                        row_xs.push(x);
+                    }
+                }
+                if row_xs.len() >= 15 {
+                    let x0 = *row_xs.first().unwrap();
+                    let x1 = *row_xs.last().unwrap();
+                    in_band = match in_band {
+                        Some((bx0, bx1, by0, _)) => Some((bx0.min(x0), bx1.max(x1), by0, y)),
+                        None => Some((x0, x1, y, y)),
+                    };
+                } else if let Some((bx0, bx1, by0, by1)) = in_band.take() {
+                    if by1 - by0 >= 10 {
+                        bands.push((((bx0 + bx1) as f32) / 2.0, ((by0 + by1) as f32) / 2.0));
+                    }
+                }
+            }
+            bands
+        };
+
+        let click_at = |x: f32, y: f32| {
+            let pos = slint::LogicalPosition::new(x, y);
+            TEST_WIN.with(|w| {
+                if let Some(sw) = w.borrow().as_ref() {
+                    sw.dispatch_event(WindowEvent::PointerMoved { position: pos });
+                    sw.dispatch_event(WindowEvent::PointerPressed {
+                        position: pos,
+                        button: PointerEventButton::Left,
+                    });
+                    sw.dispatch_event(WindowEvent::PointerReleased {
+                        position: pos,
+                        button: PointerEventButton::Left,
+                    });
+                }
+            });
+        };
+
+        let send_slint_key = |key: slint::SharedString| {
+            win.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+            win.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: key });
+            let _ = super::test_platform::render_rgba(1046, 552);
+        };
+
+        // Initially Stage 2 (800) and Stage 3 (1000) are enabled -> 2 checked stage toggles.
+        let initial_bands = find_checked_toggle_bands();
+        assert_eq!(initial_bands.len(), 2, "expected 2 enabled stage toggles: {initial_bands:?}");
+        let (s2_x, s2_y) = initial_bands[0];
+        let (s3_x, s3_y) = initial_bands[1];
+        let row_step_y = s3_y - s2_y;
+        let s1_y = (s2_y - row_step_y).max(185.0) as u32;
+
+        // 1. Click Stage 2 toggle -> Stage 2 disables (0), leaving Stage 3 checked (locked last stage).
+        click_at(s2_x, s2_y);
+        assert_eq!(sh.state.borrow().cfg.profiles[0].dpi_stages[1], 0);
+        assert_eq!(find_checked_toggle_bands().len(), 1);
+
+        // 2. Switch to profile "Oyun" where Stage 2 IS enabled (1200): Stage 2 toggle MUST visually turn ON!
+        sh.select_profile(1);
+        assert_eq!(sh.state.borrow().selected, "Oyun");
+        assert_eq!(
+            find_checked_toggle_bands().len(),
+            2,
+            "switching to Oyun must visually show Stage 2 toggle as ON (binding must not break)"
+        );
+
+        // 3. Switch back to "Varsayılan" (Stage 2 OFF -> 1 checked band), then second click on Stage 2 re-enables it!
+        sh.select_profile(0);
+        assert_eq!(find_checked_toggle_bands().len(), 1);
+        click_at(s2_x, s2_y);
+        assert!(sh.state.borrow().cfg.profiles[0].dpi_stages[1] >= 800);
+        assert_eq!(find_checked_toggle_bands().len(), 2);
+
+        // 4. Keyboard Tab traversal reaches Stage 1's ControlledToggle (detected via FocusRing dark border
+        // around Stage 1's toggle), then Space enables Stage 1 and Return disables it back to 0!
+        let has_stage1_focus_ring = || -> bool {
+            let img = super::test_platform::render_rgba(1046, 552);
+            let mut dark = 0usize;
+            for y in s1_y.saturating_sub(14)..=(s1_y + 14).min(551) {
+                for x in (s2_x as u32).saturating_sub(24)..=((s2_x as u32) + 24).min(1045) {
+                    let p = img.get_pixel(x, y).0;
+                    if p[0] < 60 && p[1] < 60 && p[2] < 60 {
+                        dark += 1;
+                    }
+                }
+            }
+            dark >= 25
+        };
+        let mut focused_stage1 = false;
+        for _ in 0..30 {
+            send_slint_key(slint::platform::Key::Tab.into());
+            if has_stage1_focus_ring() {
+                focused_stage1 = true;
+                break;
+            }
+        }
+        assert!(
+            focused_stage1,
+            "Stage 1 ControlledToggle must be reachable via Key::Tab with visible FocusRing"
+        );
+        send_slint_key(" ".into());
+        assert!(
+            sh.state.borrow().cfg.profiles[0].dpi_stages[0] >= 800,
+            "Space on focused Stage 1 ControlledToggle must enable Stage 1"
+        );
+        assert_eq!(find_checked_toggle_bands().len(), 3);
+        send_slint_key(slint::platform::Key::Return.into());
+        assert_eq!(
+            sh.state.borrow().cfg.profiles[0].dpi_stages[0], 0,
+            "Return on focused Stage 1 ControlledToggle must disable Stage 1 back to 0"
+        );
+        assert_eq!(find_checked_toggle_bands().len(), 2);
+
+        // 5. Disable Stage 2 again, then attempt to disable Stage 3 (the LAST enabled stage):
+        // blocked -> model keeps Stage 3 enabled AND visual toggle remains checked!
+        click_at(s2_x, s2_y);
+        assert_eq!(find_checked_toggle_bands().len(), 1);
+        click_at(s3_x, s3_y);
+        assert_eq!(sh.state.borrow().cfg.profiles[0].dpi_stages[2], 1000);
+        assert_eq!(find_checked_toggle_bands().len(), 1);
+
+        // 6. Re-read from mouse updating Stage 2 back to 800 updates visual toggle immediately.
+        win.global::<MouseState>().invoke_read_clicked();
+        let req_id = *sh.pending.borrow().keys().max().unwrap();
+        let cb = sh.pending.borrow_mut().remove(&req_id).unwrap();
+        cb(
+            &sh,
+            Ok(PipeResponse::from_data(Ok(Profile {
+                name: "Varsayılan".into(),
+                dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+                active_stage: 2,
+                ..Profile::default()
+            }))),
+        );
+        assert_eq!(
+            find_checked_toggle_bands().len(),
+            2,
+            "ReadMouse must visually update Stage 2 toggle back to ON"
+        );
+    }
 }

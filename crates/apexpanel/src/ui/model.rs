@@ -1185,6 +1185,7 @@ pub fn toggle_stage_slot(p: &mut Profile, i: usize, enabled: bool) -> Result<(),
 
 /// `i`. kademeyi siler ya da seyrek fiziksel yuva tablosunda `0` yaparak kapatır (en az 1 etkin
 /// kademe kalır); öteki fiziksel yuvaların sırası kaymaz, etkin kademe açık bir yuvada kalır.
+#[cfg(test)]
 pub fn remove_stage(p: &mut Profile, i: usize) -> Result<(), String> {
     if i >= p.dpi_stages.len() || p.dpi_stages[i] == 0 {
         return Err(
@@ -1209,6 +1210,11 @@ pub fn remove_stage(p: &mut Profile, i: usize) -> Result<(), String> {
     if i < p.stage_colors.len() {
         p.stage_colors.remove(i);
     }
+    if let Some(mask) = p.stage_color_mask {
+        let low = mask & ((1u8 << i) - 1);
+        let high = (mask >> (i + 1)) << i;
+        p.stage_color_mask = Some(low | high);
+    }
     let active = usize::from(p.active_stage);
     let fixed = if i < active { active - 1 } else { active };
     p.active_stage = fixed.min(p.dpi_stages.len() - 1) as u8;
@@ -1222,13 +1228,15 @@ pub fn set_stage(p: &mut Profile, i: usize, dpi: u32) {
     }
 }
 
-/// Bağımsız X/Y DPI kipini açar ya da kapatır (`0` = X değerini izler).
+/// Bağımsız X/Y DPI kipini açar ya da kapatır (`0` = X değerini izler, `Some(false)` donanım Y'yi X'e eşitler).
 pub fn set_xy_dpi(p: &mut Profile, enabled: bool) {
     if enabled {
+        p.xy_dpi = Some(true);
         if p.dpi_stages_y.len() != p.dpi_stages.len() {
-            p.dpi_stages_y = vec![0; p.dpi_stages.len()];
+            p.dpi_stages_y.resize(p.dpi_stages.len(), 0);
         }
     } else {
+        p.xy_dpi = Some(false);
         p.dpi_stages_y.clear();
     }
 }
@@ -1241,6 +1249,7 @@ pub fn set_stage_y(p: &mut Profile, i: usize, dpi_y: u32) {
     if x == 0 {
         return;
     }
+    p.xy_dpi = Some(true);
     if p.dpi_stages_y.len() != p.dpi_stages.len() {
         p.dpi_stages_y.resize(p.dpi_stages.len(), 0);
     }
@@ -1248,17 +1257,18 @@ pub fn set_stage_y(p: &mut Profile, i: usize, dpi_y: u32) {
     p.dpi_stages_y[i] = if rounded == x { 0 } else { rounded };
 }
 
-/// `i`. fiziksel yuvanın RGB rengini ayarlar.
+/// `i`. fiziksel yuvanın RGB rengini ayarlar; dokunulmamış diğer yuvaların donanım renklerini ezmez.
 pub fn set_stage_color(p: &mut Profile, i: usize, rgb: [u8; 3]) {
-    if i >= p.dpi_stages.len() {
+    if i >= p.dpi_stages.len() || i >= MAX_STAGES {
         return;
     }
-    if p.stage_colors.len() < p.dpi_stages.len() {
-        for ci in p.stage_colors.len()..p.dpi_stages.len() {
-            p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[ci]);
-        }
+    let prev_mask = p.effective_color_mask();
+    while p.stage_colors.len() <= i {
+        let ci = p.stage_colors.len();
+        p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[ci]);
     }
     p.stage_colors[i] = rgb;
+    p.stage_color_mask = Some(prev_mask | (1u8 << i));
 }
 
 /// Sayı kutusuna (`SpinBox`) yazılan ham metni doğrular: yalnızca `[min, max]` aralığındaki
@@ -1307,7 +1317,7 @@ impl PendingSpin {
                 let Some(cur) = st.cfg.profile(profile) else {
                     return false;
                 };
-                if cur.dpi_stages_y.is_empty() {
+                if !cur.is_xy_dpi_independent() {
                     return false;
                 }
                 let mut next = cur.clone();

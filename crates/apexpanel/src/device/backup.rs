@@ -501,16 +501,28 @@ fn load(path: &Path) -> Result<Backup, MouseError> {
 /// Yuvaya ilk geçişte (o yuvada ilk SET 83'ten önce) okunan 211'i yedeğe `211_p<yuva>` olarak
 /// ekler. Yuva zaten yedekteki `211`in yuvasıysa ya da kayıt varsa dokunmaz.
 pub fn record_slot_211(path: &Path, slot: u8, raw: &[u8; 64]) -> Result<(), MouseError> {
-    let io = |m: String| MouseError::Failed(format!("Yuva yedeği yazılamadı: {m}"));
+    use crate::i18n::{locale, pick, Locale};
+    let io = |m: String| {
+        MouseError::Failed(match locale() {
+            Locale::En => format!("Could not write slot backup: {m}"),
+            Locale::ZhCn => format!("无法写入槽位备份：{m}"),
+            Locale::Tr => format!("Yuva yedeği yazılamadı: {m}"),
+        })
+    };
     if raw[8] != slot || decode_options0(raw).is_err() {
-        return Err(io("211 cevabı yuvayla uyuşmuyor".into()));
+        return Err(io(pick(
+            "211 reply does not match slot",
+            "211 响应与槽位不匹配",
+            "211 cevabı yuvayla uyuşmuyor",
+        )
+        .into()));
     }
     let text = std::fs::read_to_string(path).map_err(|e| io(e.to_string()))?;
     let mut doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| io(e.to_string()))?;
     let fare = doc
         .get_mut("fare")
         .and_then(|f| f.as_object_mut())
-        .ok_or_else(|| io("\"fare\" bölümü yok".into()))?;
+        .ok_or_else(|| io(pick("missing \"fare\" section", "缺少“fare”数据段", "\"fare\" bölümü yok").into()))?;
     let key = format!("211_p{slot}");
     let own_slot = fare
         .get("211")
@@ -553,7 +565,7 @@ fn restore_with(
             let mut w = Want {
                 stages: Some(d.stages.clone()),
                 stages_y: Some(d.stages_y.clone()),
-                colors: Some(d.colors[..d.stages.len()].to_vec()),
+                colors: Some(d.colors.map(Some)),
                 active_stage: Some(d.active),
                 ..Want::default()
             };
@@ -575,7 +587,16 @@ fn restore_with(
         .iter()
         .find(|(s, _)| *s == a)
         .map(|(_, d)| d)
-        .ok_or_else(|| MouseError::Failed("Yedekte etkin yuvanın DPI kaydı yok".into()))?;
+        .ok_or_else(|| {
+            MouseError::Failed(
+                crate::i18n::pick(
+                    "Backup is missing DPI entry for active slot",
+                    "备份中缺少当前生效槽位的 DPI 记录",
+                    "Yedekte etkin yuvanın DPI kaydı yok",
+                )
+                .into(),
+            )
+        })?;
     let o = &b.opts0;
     plan.push((
         a,
@@ -589,7 +610,7 @@ fn restore_with(
             sleep_s: Some(o.sleep.rf_s).filter(|&v| v <= crate::config::SLEEP_MAX_S),
             stages: Some(own.stages.clone()),
             stages_y: Some(own.stages_y.clone()),
-            colors: Some(own.colors[..own.stages.len()].to_vec()),
+            colors: Some(own.colors.map(Some)),
             active_stage: Some(own.active),
         },
     ));
@@ -602,10 +623,17 @@ fn restore_with(
     if let Some(max) = l.max_rate_hz() {
         for (slot, w) in &mut plan {
             if let Some(hz) = w.rate_hz.filter(|&hz| hz > max) {
-                warnings.push(format!(
-                    "Yuva {slot}: yedekteki tarama hızı {hz} Hz bu bağlantıda desteklenmiyor, \
-                     {max} Hz olarak geri yüklendi"
-                ));
+                warnings.push(match crate::i18n::locale() {
+                    crate::i18n::Locale::En => format!(
+                        "Slot {slot}: polling rate {hz} Hz in backup is unsupported on this link; restored as {max} Hz"
+                    ),
+                    crate::i18n::Locale::ZhCn => format!(
+                        "槽位 {slot}：备份中的回报率 {hz} Hz 在当前连接方式下不受支持，已恢复为 {max} Hz"
+                    ),
+                    crate::i18n::Locale::Tr => format!(
+                        "Yuva {slot}: yedekteki tarama hızı {hz} Hz bu bağlantıda desteklenmiyor, {max} Hz olarak geri yüklendi"
+                    ),
+                });
                 w.rate_hz = Some(max);
             }
         }

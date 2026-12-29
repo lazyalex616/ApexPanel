@@ -567,10 +567,35 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
         if screen_locked(&s) {
             return;
         }
+        let mut legacy_irreversible = false;
         edit(&s, |st| {
             let i = st.picture_design();
-            st.edit_screen(|c| c.designs[i].background.crisp = on);
+            st.edit_screen(|c| {
+                c.designs[i].background.crisp = on;
+                if let Some(p) = &mut c.designs[i].background.image {
+                    let cur = Path::new(p.as_str());
+                    if let Some(dir) = cur.parent() {
+                        if let Some(switched) =
+                            crate::screen_store::resolve_cached_variant(dir, cur, on)
+                        {
+                            *p = switched.to_string_lossy().into_owned();
+                        } else if on && crate::screen_store::is_irreversible_smooth_cache(cur) {
+                            legacy_irreversible = true;
+                        }
+                    }
+                }
+            });
         });
+        if legacy_irreversible {
+            s.info(
+                crate::i18n::pick(
+                    "Cached image was previously downscaled; re-select the original file above for full crisp QR sharpness.",
+                    "当前缓存图片此前已平滑缩放；如需完整锐利二维码效果，请在上方重新选择原图。",
+                    "Önbellekteki görsel daha önce yumuşatılarak küçültülmüş; tam keskin QR için üstten özgün dosyayı yeniden seçin.",
+                ),
+                false,
+            );
+        }
     });
     let s = sh.clone();
     g.on_export_png(move || {
@@ -622,23 +647,64 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
         let Some(win) = s.win.upgrade() else {
             return;
         };
-        let res = s.state.borrow_mut().save_design_as(name.as_str());
-        let g = win.global::<ScreenState>();
-        match res {
-            Ok(saved_name) => {
-                g.set_template_error("".into());
-                g.set_template_draft("".into());
-                clear_gif_selection(&s);
-                s.refresh_all();
+        let (prev_screen, prev_selected, prev_widget) = {
+            let st = s.state.borrow();
+            (
+                st.cfg.screen.clone(),
+                st.selected_design.clone(),
+                st.screen_widget,
+            )
+        };
+        let saved_name = match s.state.borrow_mut().save_design_as(name.as_str()) {
+            Ok(n) => n,
+            Err(e) => {
+                win.global::<ScreenState>().set_template_error(e.into());
+                return;
+            }
+        };
+        win.global::<ScreenState>().set_template_error("".into());
+        s.save_screen_then(move |sh, ok| {
+            if ok {
+                if let Some(win) = sh.win.upgrade() {
+                    let g = win.global::<ScreenState>();
+                    g.set_template_error("".into());
+                    g.set_template_draft("".into());
+                }
+                clear_gif_selection(sh);
+                sh.refresh_all();
                 let msg = match crate::i18n::locale() {
                     crate::i18n::Locale::En => format!("Saved template \"{saved_name}\"."),
                     crate::i18n::Locale::ZhCn => format!("已保存屏幕模板“{saved_name}”。"),
                     crate::i18n::Locale::Tr => format!("\"{saved_name}\" şablonu kaydedildi."),
                 };
-                s.info(msg, false);
+                sh.info(msg, false);
+            } else {
+                {
+                    let mut st = sh.state.borrow_mut();
+                    st.cfg.screen = prev_screen;
+                    st.selected_design = prev_selected;
+                    st.screen_widget = prev_widget;
+                    st.dirty = st.cfg != st.saved;
+                }
+                if let Some(win) = sh.win.upgrade() {
+                    let err_txt = {
+                        let b = sh.banner.borrow();
+                        if b.1 && !b.0.is_empty() {
+                            b.0.clone()
+                        } else {
+                            crate::i18n::pick(
+                                "Could not save template; please try again.",
+                                "无法保存模板，请重试。",
+                                "Şablon kaydedilemedi; yeniden deneyin.",
+                            )
+                            .into()
+                        }
+                    };
+                    win.global::<ScreenState>().set_template_error(err_txt.into());
+                }
+                sh.refresh_all();
             }
-            Err(e) => g.set_template_error(e.into()),
-        }
+        });
     });
     let s = sh.clone();
     g.on_template_selected(move |i| {
@@ -662,21 +728,54 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
             return;
         }
         let idx = usize::try_from(i).unwrap_or(usize::MAX);
-        let res = s.state.borrow_mut().delete_design_at(idx);
-        match res {
-            Ok(()) => {
-                *s.screen.picture_name.borrow_mut() = None;
-                if let Some(win) = s.win.upgrade() {
+        let (prev_screen, prev_selected, prev_widget) = {
+            let st = s.state.borrow();
+            (
+                st.cfg.screen.clone(),
+                st.selected_design.clone(),
+                st.screen_widget,
+            )
+        };
+        if let Err(e) = s.state.borrow_mut().delete_design_at(idx) {
+            if let Some(win) = s.win.upgrade() {
+                win.global::<ScreenState>().set_template_error(e.into());
+            }
+            return;
+        }
+        s.save_screen_then(move |sh, ok| {
+            if ok {
+                *sh.screen.picture_name.borrow_mut() = None;
+                if let Some(win) = sh.win.upgrade() {
                     win.global::<ScreenState>().set_template_error("".into());
                 }
-                s.refresh_all();
-            }
-            Err(e) => {
-                if let Some(win) = s.win.upgrade() {
-                    win.global::<ScreenState>().set_template_error(e.into());
+                sh.refresh_all();
+            } else {
+                {
+                    let mut st = sh.state.borrow_mut();
+                    st.cfg.screen = prev_screen;
+                    st.selected_design = prev_selected;
+                    st.screen_widget = prev_widget;
+                    st.dirty = st.cfg != st.saved;
                 }
+                if let Some(win) = sh.win.upgrade() {
+                    let err_txt = {
+                        let b = sh.banner.borrow();
+                        if b.1 && !b.0.is_empty() {
+                            b.0.clone()
+                        } else {
+                            crate::i18n::pick(
+                                "Could not delete template; please try again.",
+                                "无法删除模板，请重试。",
+                                "Şablon silinemedi; yeniden deneyin.",
+                            )
+                            .into()
+                        }
+                    };
+                    win.global::<ScreenState>().set_template_error(err_txt.into());
+                }
+                sh.refresh_all();
             }
-        }
+        });
     });
 
     let s = sh.clone();
@@ -3128,21 +3227,40 @@ mod tests {
 
     #[test]
     fn screen_templates_crisp_toggle_and_128x128_png_export_work_offline() {
+        use crate::ipc::PipeResponse;
+
         super::super::test_platform::init();
         let win = AppWindow::new().unwrap();
         let sh = test_shell(&win);
+        sh.loaded.set(true);
         install(&sh, &win);
         sh.refresh_all();
+
+        let ack_screen_save = |sh: &Rc<Shell>| {
+            let sent = sh.inflight.borrow().clone().expect("inflight screen save");
+            let id = *sh.pending.borrow().keys().max().unwrap();
+            let cb = sh.pending.borrow_mut().remove(&id).unwrap();
+            cb(
+                sh,
+                Ok(PipeResponse::ok(serde_json::json!({
+                    "config": sent,
+                    "warnings": [],
+                    "config_revision": 2
+                }))),
+            );
+        };
 
         // Add overlay widget, enable crisp QR mode, and save as two named templates.
         sh.state.borrow_mut().chip_clicked(WidgetKind::Dpi, String::new());
         win.global::<ScreenState>().invoke_picture_crisp_toggled(true);
         win.global::<ScreenState>().invoke_template_saved("QR Kartı".into());
+        ack_screen_save(&sh);
         assert_eq!(sh.state.borrow().selected_design, "QR Kartı");
         assert!(sh.state.borrow().design().unwrap().background.crisp);
 
         sh.state.borrow_mut().chip_clicked(WidgetKind::Date, String::new());
         win.global::<ScreenState>().invoke_template_saved("Pano 2".into());
+        ack_screen_save(&sh);
         assert_eq!(sh.state.borrow().design_names(), vec!["Resim", "QR Kartı", "Pano 2"]);
 
         // Switching back to template index 0 ("Resim") restores its untouched single-widget layout,
@@ -3163,8 +3281,82 @@ mod tests {
         let _ = std::fs::remove_file(&out_path);
         assert_eq!(dims, (128, 128));
 
-        // Deleting a template updates the template model cleanly.
+        // Deleting a template updates the template model cleanly via hub persistence.
         win.global::<ScreenState>().invoke_template_deleted(1);
+        ack_screen_save(&sh);
         assert_eq!(sh.state.borrow().design_names(), vec!["Resim", "Pano 2"]);
+    }
+
+    #[test]
+    fn neon_fork_p1_2_screen_templates_persist_via_hub_and_keep_draft_on_failure() {
+        use crate::config::{Config, Profile};
+        use crate::ipc::PipeResponse;
+
+        super::super::test_platform::init();
+        let win = AppWindow::new().unwrap();
+        let sh = test_shell(&win);
+        sh.loaded.set(true);
+        install(&sh, &win);
+        {
+            let mut st = sh.state.borrow_mut();
+            let mut base = Config::default();
+            base.profiles.push(Profile::default());
+            *st = model::EditState::new(base);
+            // Make an unsaved mouse profile edit to verify screen-only template save excludes it!
+            st.cfg.profiles[0].report_rate_hz = 4000;
+            st.dirty = true;
+            st.chip_clicked(WidgetKind::Dpi, String::new());
+        }
+        sh.refresh_all();
+
+        let g = win.global::<ScreenState>();
+        g.set_template_draft("QR Kartı".into());
+        g.invoke_template_saved("QR Kartı".into());
+
+        assert!(
+            !sh.pending.borrow().is_empty(),
+            "saving a screen template must persist via hub SetConfig instead of staying in memory only"
+        );
+        // Sent config must preserve saved mouse settings (1000 Hz), NOT the unsaved 4000 Hz draft.
+        let sent_first = sh.inflight.borrow().clone().unwrap();
+        assert_eq!(sent_first.profiles[0].report_rate_hz, 1000);
+        assert_eq!(
+            g.get_template_draft().as_str(),
+            "QR Kartı",
+            "template draft must remain intact until hub SetConfig confirms persistence"
+        );
+
+        // 1. Hub save failure: rolls back template list, preserves draft "QR Kartı", surfaces error for retry.
+        let id1 = *sh.pending.borrow().keys().max().unwrap();
+        let cb1 = sh.pending.borrow_mut().remove(&id1).unwrap();
+        cb1(&sh, Ok(PipeResponse::err("Disk full")));
+        assert_eq!(g.get_template_draft().as_str(), "QR Kartı");
+        assert!(g.get_template_error().as_str().contains("Disk full"));
+        assert!(!sh.state.borrow().design_names().contains(&"QR Kartı".to_string()));
+
+        // 2. Retry succeeds: clears draft, persists to disk, survives Config::load reopen, preserves mouse 4000 Hz draft.
+        let draft = g.get_template_draft().to_string();
+        g.invoke_template_saved(draft.into());
+        let persisted = sh.inflight.borrow().clone().unwrap();
+        let id2 = *sh.pending.borrow().keys().max().unwrap();
+        let cb2 = sh.pending.borrow_mut().remove(&id2).unwrap();
+        cb2(
+            &sh,
+            Ok(PipeResponse::ok(serde_json::json!({
+                "config": persisted,
+                "warnings": [],
+                "config_revision": 3
+            }))),
+        );
+        assert_eq!(g.get_template_draft().as_str(), "");
+        assert_eq!(g.get_template_error().as_str(), "");
+        assert_eq!(sh.state.borrow().cfg.profiles[0].report_rate_hz, 4000);
+
+        let cfg_file = std::env::temp_dir().join(format!("apexpanel-tpl-reopen-{}.toml", std::process::id()));
+        persisted.save(&cfg_file).unwrap();
+        let (reopened_cfg, _) = Config::load(&cfg_file);
+        let _ = std::fs::remove_file(&cfg_file);
+        let reopened_st = model::EditState::new(reopened_cfg);
+        assert!(reopened_st.design_names().contains(&"QR Kartı".to_string()));
     }
 }

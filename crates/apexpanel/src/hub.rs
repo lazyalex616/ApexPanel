@@ -1212,6 +1212,7 @@ impl Hub {
                 e.to_string(),
             ));
         }
+        self.config_revision = self.config_revision.wrapping_add(1);
         Ok(want)
     }
 
@@ -2495,6 +2496,116 @@ mod tests {
         assert_eq!(hub.toggle_tray_autostart(&mut run_mem).unwrap(), true);
         assert!(hub.cfg.autostart);
         assert!(run_mem.value.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn neon_fork_p0_1_and_p1_3_import_wake_restart_and_tray_revision_while_ui_open() {
+        use crate::ui::model::EditState;
+
+        let dir = std::env::temp_dir().join(format!(
+            "apexpanel-neon-fork-p01-p13-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        let (_ev_tx, ev_rx) = mpsc::channel();
+        let (dev_tx, dev_rx) = mpsc::channel();
+        let mut hub = Hub {
+            hwnd: null_mut(),
+            alerter: BatteryAlerter::new(&[20, 10]),
+            screen: ScreenCtl::new(dir.join("screen"), Now::read()),
+            clock: ClockCtl::default(),
+            config_revision: 1,
+            cfg: Config::default(),
+            cfg_path: cfg_path.clone(),
+            exe: PathBuf::from(r"C:\Program Files\Apex Panel\apexpanel.exe"),
+            config_broken: false,
+            rx: ev_rx,
+            device_tx: Some(dev_tx),
+            device: Some(DeviceStatus {
+                connected: true,
+                mouse_awake: false,
+                read_failed: false,
+                dpi_stages: vec![],
+                active_stage: 0,
+                screen: true,
+            }),
+            battery: None,
+            driver_conflict: false,
+            driver_leftover: false,
+            exit_deadline: None,
+            active_profile: None,
+            applied_profile: None,
+            profile_pending: false,
+            icon: null_mut(),
+            icon_key: (None, false),
+            tray_ok: false,
+            tray_retries: 0,
+            pending_notice: None,
+            last_error: None,
+            settings_child: None,
+        };
+        let call = |hub: &mut Hub, req: PipeRequest| {
+            let (tx, rx) = mpsc::channel();
+            hub.on_pipe(req, tx);
+            rx.recv().unwrap()
+        };
+
+        // P0-1: Empty config -> import "FPS" -> save -> wake / late FirstProfile -> restart.
+        let mut st = EditState::new(hub.cfg.clone());
+        let (parsed, _) = crate::config::parse_imported_profiles(
+            "name = \"FPS\"\ndpi-stages = [400, 800]\nactive-stage = 1\nreport-rate-hz = 2000\n",
+        )
+        .unwrap();
+        let added = st.import_profiles(parsed).unwrap();
+        assert_eq!(added, vec!["FPS"]);
+        assert_eq!(st.cfg.default_profile, "");
+        let save_resp = call(
+            &mut hub,
+            PipeRequest::SetConfig {
+                config: Box::new(st.auto_save_config().unwrap()),
+            },
+        );
+        assert!(save_resp.ok);
+        assert!(matches!(dev_rx.try_recv(), Ok(DeviceCmd::CancelFirstProfile)));
+        assert!(dev_rx.try_recv().is_err(), "importing FPS must not auto-apply to hardware");
+
+        // Mouse wakes and a late/in-flight FirstProfile arrives: must NOT create empty-named or duplicate profile.
+        hub.on_event(AppEvent::Device(DeviceStatus {
+            connected: true,
+            mouse_awake: true,
+            read_failed: false,
+            dpi_stages: vec![800, 1600],
+            active_stage: 0,
+            screen: true,
+        }));
+        hub.on_event(AppEvent::FirstProfile(crate::config::Profile::default()));
+        assert_eq!(hub.cfg.profiles.len(), 1);
+        assert_eq!(hub.cfg.profiles[0].name, "FPS");
+
+        // Restart reload from disk: profiles = ["FPS"], needs_initial_profile == false.
+        let (reloaded, outcome) = Config::load(&cfg_path);
+        assert!(matches!(outcome, LoadOutcome::Loaded(_)));
+        assert_eq!(reloaded.profiles.len(), 1);
+        assert_eq!(reloaded.profiles[0].name, "FPS");
+        assert!(!crate::needs_initial_profile(&reloaded));
+
+        // P1-3: Toggling autostart from tray while Settings UI is open MUST bump config_revision.
+        let rev_before = hub.status_data().config_revision.unwrap();
+        let mut run_mem = autostart::fake::MemoryRun {
+            value: Some(autostart::desired(&hub.exe)),
+            fail_writes: false,
+        };
+        assert_eq!(hub.toggle_tray_autostart(&mut run_mem).unwrap(), false);
+        assert_eq!(
+            hub.status_data().config_revision,
+            Some(rev_before + 1),
+            "tray autostart save must bump config_revision so open Settings window reloads"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

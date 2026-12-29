@@ -280,7 +280,7 @@ pub struct Want {
     pub sleep_s: Option<u16>,
     pub stages: Option<Vec<u32>>,
     pub stages_y: Option<Vec<u32>>,
-    pub colors: Option<Vec<[u8; 3]>>,
+    pub colors: Option<[Option<[u8; 3]>; MAX_DPI_STAGES]>,
     pub active_stage: Option<u8>,
 }
 
@@ -297,7 +297,7 @@ impl Want {
             sleep_s: p.sleep_s,
             stages: Some(p.dpi_stages.clone()),
             stages_y: p.effective_stages_y(),
-            colors: (!p.stage_colors.is_empty()).then(|| p.stage_colors.clone()),
+            colors: p.effective_color_overrides(),
             active_stage: Some(p.active_stage),
         }
     }
@@ -406,24 +406,6 @@ impl Want {
                 }
             }
         }
-        if let Some(cols) = &self.colors {
-            if cols.len() > MAX_DPI_STAGES {
-                return Err(failed(pick(
-                    "at most 8 DPI stage colors are allowed",
-                    "最多支持 8 个 DPI 档位颜色",
-                    "DPI renk sayısı en fazla 8 olmalı",
-                )));
-            }
-            if let Some(xs) = &self.stages {
-                if cols.len() != xs.len() {
-                    return Err(failed(pick(
-                        "DPI color count must match stage count",
-                        "DPI 颜色数量必须与档位数量一致",
-                        "DPI renk sayısı kademe sayısıyla aynı olmalı",
-                    )));
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -498,26 +480,39 @@ pub fn read_212(l: &dyn MouseLink, slot: u8) -> Result<([u8; 64], DpiStages), Mo
 pub fn read_profile(l: &dyn MouseLink) -> Result<(Profile, [u8; 64], [u8; 64]), MouseError> {
     let (r211, o) = read_211(l)?;
     let (r212, d) = read_212(l, o.profile)?;
-    let dpi_stages_y = if d.stages_y != d.stages {
-        d.stages
-            .iter()
-            .zip(&d.stages_y)
-            .map(|(&x, &y)| if x != 0 && y != x { y } else { 0 })
-            .collect()
+    let (xy_dpi, dpi_stages_y) = if d.stages_y != d.stages {
+        (
+            Some(true),
+            d.stages
+                .iter()
+                .zip(&d.stages_y)
+                .map(|(&x, &y)| if x != 0 && y != x { y } else { 0 })
+                .collect(),
+        )
     } else {
-        Vec::new()
+        (None, Vec::new())
     };
-    let cur_cols = &d.colors[..d.stages.len()];
-    let stage_colors = if cur_cols != &apex_proto::DEFAULT_STAGE_COLORS[..d.stages.len()] {
-        cur_cols.to_vec()
+    let trailing_custom = d.colors[d.stages.len()..]
+        .iter()
+        .enumerate()
+        .any(|(off, &rgb)| {
+            rgb != [0, 0, 0]
+                && rgb != apex_proto::DEFAULT_STAGE_COLORS[d.stages.len() + off]
+        });
+    let (stage_colors, stage_color_mask) = if trailing_custom {
+        (d.colors.to_vec(), Some(0xFF))
+    } else if d.colors[..d.stages.len()] == apex_proto::DEFAULT_STAGE_COLORS[..d.stages.len()] {
+        (Vec::new(), None)
     } else {
-        Vec::new()
+        (d.colors[..d.stages.len()].to_vec(), None)
     };
     let p = Profile {
         name: "Varsayılan".into(),
         dpi_stages: d.stages,
+        xy_dpi,
         dpi_stages_y,
         stage_colors,
+        stage_color_mask,
         active_stage: d.active,
         report_rate_hz: o.report_rate_hz,
         debounce_ms: o.debounce_ms,
@@ -570,12 +565,24 @@ fn build_set0(
 }
 
 fn diff1(d: &DpiStages, w: &Want) -> Options1Change {
-    let cur_colors = &d.colors[..d.stages.len()];
+    let colors = w.colors.and_then(|want_cols| {
+        let mut diff = [None; MAX_DPI_STAGES];
+        let mut any = false;
+        for (i, slot_rgb) in want_cols.into_iter().enumerate() {
+            if let Some(rgb) = slot_rgb {
+                if d.colors[i] != rgb {
+                    diff[i] = Some(rgb);
+                    any = true;
+                }
+            }
+        }
+        any.then_some(diff)
+    });
     Options1Change {
         active_stage: w.active_stage.filter(|&v| v != d.active),
         stages: w.stages.clone().filter(|v| *v != d.stages),
         stages_y: w.stages_y.clone().filter(|v| *v != d.stages_y),
-        colors: w.colors.clone().filter(|v| v.as_slice() != cur_colors),
+        colors,
     }
 }
 
@@ -715,7 +722,11 @@ pub fn apply_want(
         std::thread::sleep(settle);
         let (r, o) = read_211(l)?;
         if o.profile != slot {
-            return Err(failed("doğrulanamadı: profil yuvası değişmedi"));
+            return Err(failed(crate::i18n::pick(
+                "verification failed: profile slot did not change",
+                "校验失败：硬件配置槽位未切换",
+                "doğrulanamadı: profil yuvası değişmedi",
+            )));
         }
         // Yuvanın dokunulmamış 211'i: yedeğe ek kayıt olarak yazılabilsin.
         obs(slot, &r)?;
@@ -757,7 +768,11 @@ pub fn apply_want(
     let (_, o) = read_211(l)?;
     let (_, d) = read_212(l, slot)?;
     if o.profile != slot {
-        return Err(failed("doğrulanamadı: etkin yuva beklenenden farklı"));
+        return Err(failed(crate::i18n::pick(
+            "verification failed: active slot differs from expected",
+            "校验失败：当前生效槽位与预期不一致",
+            "doğrulanamadı: etkin yuva beklenenden farklı",
+        )));
     }
     let (rest0, rest1) = (diff0(&o, want), diff1(&d, want));
     let rest_sleep = diff_sleep(&o, want);
@@ -765,9 +780,17 @@ pub fn apply_want(
         || rest_sleep.is_some()
         || rest1 != Options1Change::default()
     {
-        return Err(failed(format!(
-            "doğrulanamadı: geri okunan değerler istenenle uyuşmuyor ({rest0:?} {rest_sleep:?} {rest1:?})"
-        )));
+        return Err(failed(match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!(
+                "verification failed: readback values did not match requested ({rest0:?} {rest_sleep:?} {rest1:?})"
+            ),
+            crate::i18n::Locale::ZhCn => format!(
+                "校验失败：回读参数与下发值不一致（{rest0:?} {rest_sleep:?} {rest1:?}）"
+            ),
+            crate::i18n::Locale::Tr => format!(
+                "doğrulanamadı: geri okunan değerler istenenle uyuşmuyor ({rest0:?} {rest_sleep:?} {rest1:?})"
+            ),
+        }));
     }
     Ok(ApplyOutcome::Written { packets })
 }
@@ -1673,5 +1696,103 @@ mod tests {
         bad.x_sensitivity = Some(201);
         assert!(apply0(&m, &bad, 0).is_err());
         assert!(m.sets().is_empty());
+    }
+
+    #[test]
+    fn neon_fork_p1_1_and_p1_4_xy_link_and_partial_color_preserve_live_hardware() {
+        let m = FakeMouse::new();
+        let custom_hw_colors: [[u8; 3]; 8] = [
+            [11, 22, 33],
+            [44, 55, 66],
+            [77, 88, 99],
+            [101, 102, 103],
+            [111, 112, 113],
+            [121, 122, 123],
+            [131, 132, 133],
+            [12, 34, 56],
+        ];
+        {
+            let mut s = m.0.borrow_mut();
+            let mut live = reply_212(&[0, 800, 1000, 0, 0, 0, 0, 0], 2);
+            // Slot 2 has asymmetric X=1000, Y=1400; all 8 physical slots have custom hardware RGB.
+            live[28..30].copy_from_slice(&1400u16.to_le_bytes());
+            for (i, rgb) in custom_hw_colors.into_iter().enumerate() {
+                live[40 + 3 * i..43 + 3 * i].copy_from_slice(&rgb);
+            }
+            s.o0[0] = reply_211(1000, 6, 1, false);
+            s.o1[0] = live;
+        }
+
+        // P1-1: Reading X=1000,Y=1400 then toggling independent X/Y OFF must write Y=1000 to hardware
+        // while preserving sparse physical 0-slots; legacy untouched profile must not write Y.
+        let (mut p_read, _, _) = read_profile(&m).unwrap();
+        assert_eq!(p_read.dpi_stages, vec![0, 800, 1000, 0, 0, 0, 0, 0]);
+        assert_eq!(p_read.dpi_stages_y, vec![0, 0, 1400, 0, 0, 0, 0, 0]);
+        crate::ui::model::set_xy_dpi(&mut p_read, false);
+        assert_eq!(apply0(&m, &p_read, 0), Ok(ApplyOutcome::Written { packets: 1 }));
+        let (_, d_linked) = read_212(&m, 0).unwrap();
+        assert_eq!(d_linked.stages, vec![0, 800, 1000, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            d_linked.stages_y,
+            vec![0, 800, 1000, 0, 0, 0, 0, 0],
+            "turning independent X/Y off must link hardware Y=X on enabled slots and keep 0 on disabled slots"
+        );
+
+        // P1-4: Editing ONE RGB swatch on a profile with no prior color overrides must NOT backfill
+        // DEFAULT_STAGE_COLORS over unedited enabled/disabled hardware slots.
+        let mut p_partial = Profile {
+            dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+            active_stage: 2,
+            report_rate_hz: 1000,
+            debounce_ms: 6,
+            lift_cutoff: 1,
+            angle_snap: false,
+            ..Profile::default()
+        };
+        crate::ui::model::set_stage_color(&mut p_partial, 2, [200, 100, 50]);
+        assert_eq!(apply0(&m, &p_partial, 0), Ok(ApplyOutcome::Written { packets: 1 }));
+        let (_, d_after_color) = read_212(&m, 0).unwrap();
+        let mut expected_colors = custom_hw_colors;
+        expected_colors[2] = [200, 100, 50];
+        assert_eq!(
+            d_after_color.colors, expected_colors,
+            "single-slot swatch edit must preserve all unedited enabled and disabled slot colors from GET 212"
+        );
+        // Untouched legacy profile (`xy_dpi == None`, `dpi_stages_y == []`, `stage_colors == []`)
+        // leaves asymmetric hardware Y and custom hardware colors untouched when writing rate_hz.
+        {
+            let mut s = m.0.borrow_mut();
+            s.o1[0][28..30].copy_from_slice(&1400u16.to_le_bytes());
+            let mut pkt = Packet(s.o1[0]);
+            apply_checksum(&mut pkt, ChecksumPos::Bit7, ChecksumAlgo::InvertedSum);
+            s.o1[0] = pkt.0;
+        }
+        let legacy_untouched = Profile {
+            dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+            active_stage: 2,
+            report_rate_hz: 2000,
+            debounce_ms: 6,
+            lift_cutoff: 1,
+            angle_snap: false,
+            ..Profile::default()
+        };
+        assert_eq!(Want::from_profile(&legacy_untouched).stages_y, None);
+        assert_eq!(Want::from_profile(&legacy_untouched).colors, None);
+        assert_eq!(apply0(&m, &legacy_untouched, 0), Ok(ApplyOutcome::Written { packets: 1 }));
+        assert_eq!(read_212(&m, 0).unwrap().1.stages_y[2], 1400);
+
+        // Backup + restore fidelity across all 8 physical slots (including custom color on disabled slot 7).
+        let bdir = std::env::temp_dir().join(format!("apexpanel-bkp-8col-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bdir);
+        let bpath = crate::device::backup::ensure_in(&m, &None, &bdir)
+            .unwrap()
+            .unwrap();
+        crate::ui::model::set_stage_color(&mut p_partial, 7, [1, 2, 3]);
+        p_partial.report_rate_hz = 2000;
+        assert_eq!(apply0(&m, &p_partial, 0), Ok(ApplyOutcome::Written { packets: 1 }));
+        assert_eq!(read_212(&m, 0).unwrap().1.colors[7], [1, 2, 3]);
+        crate::device::backup::restore_from(&m, &bpath).unwrap();
+        assert_eq!(read_212(&m, 0).unwrap().1.colors, expected_colors);
+        let _ = std::fs::remove_dir_all(&bdir);
     }
 }

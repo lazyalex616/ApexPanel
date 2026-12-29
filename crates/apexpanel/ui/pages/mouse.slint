@@ -1,7 +1,7 @@
 // "Fare" sayfası (tasarım §4.2, §7 sözlük, maket): DPI düzeyleri ve tepki ayarları.
 import { Theme } from "../theme.slint";
 import { ShellState } from "../state.slint";
-import { Button, FocusRing, Icon, IconButton, Segmented, Slider, SpinBox, Toggle } from "../widgets.slint";
+import { Button, ControlledToggle, FocusRing, Icon, Segmented, Slider, SpinBox, Toggle } from "../widgets.slint";
 import { Card, EmptyProfilesNote, LoadingNote, PageBody, PageHeader, ProfilePicker, ProfileStrip, RadioDot, SettingRow } from "../kit.slint";
 
 export struct StageRow {
@@ -48,12 +48,10 @@ export global MouseState {
     callback stage-y-draft(int, string);
     callback stage-slid(int, int);
     callback stage-activated(int);
-    callback stage-enabled(int);
     callback stage-slot-toggled(int, bool);
     callback stage-color-picked(int, int, int, int);
     callback xy-dpi-toggled(bool);
     callback stage-added();
-    callback stage-removed(int);
     callback rate-selected(int);
     callback debounce-changed(int);
     callback lift-selected(int);
@@ -311,12 +309,12 @@ component StageItem inherits Rectangle {
             VerticalLayout {
                 horizontal-stretch: 0;
                 alignment: center;
-                Toggle {
+                ControlledToggle {
                     label: @tr("Stage {} toggle", root.index + 1);
                     checked: root.slot-enabled;
                     enabled: root.enabled && (!root.slot-enabled || root.can-remove);
                     tier: root.tier;
-                    toggled => { root.slot-toggled(!root.slot-enabled); }
+                    toggled(want) => { root.slot-toggled(want); }
                 }
             }
         }

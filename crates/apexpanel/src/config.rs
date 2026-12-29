@@ -138,12 +138,20 @@ pub struct OsdCfg {
 pub struct Profile {
     pub name: String,
     pub dpi_stages: Vec<u32>,
+    /// `None` = eski/dokunulmamış profil (donanım Y korunur); `Some(true)` = bağımsız X/Y açık;
+    /// `Some(false)` = açıkça bağlı X=Y istendi (donanımdaki asimetrik Y değerlerini X'e eşitler).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xy_dpi: Option<bool>,
     /// İsteğe bağlı bağımsız Y ekseni DPI değerleri (`212` `[24..40]`); boşsa X ile ortaktır / donanım Y korunur.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dpi_stages_y: Vec<u32>,
     /// İsteğe bağlı fiziksel yuva RGB renkleri (`212` `[40..64]`); boşsa donanım renklerine dokunulmaz.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stage_colors: Vec<[u8; 3]>,
+    /// Hangi fiziksel yuvaların (`0..8`, bit maskesi) kullanıcı tarafından renk geçersiz kılmasına sahip olduğu;
+    /// `None` iken `stage_colors` doluysa eski davranış (`0..stage_colors.len()`), boşsa `0` (hiçbiri).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_color_mask: Option<u8>,
     pub active_stage: u8,
     pub report_rate_hz: u32,
     pub debounce_ms: u8,
@@ -215,8 +223,10 @@ impl Default for Profile {
         Self {
             name: "Varsayılan".into(),
             dpi_stages: vec![800, 1600, 3200],
+            xy_dpi: None,
             dpi_stages_y: Vec::new(),
             stage_colors: Vec::new(),
+            stage_color_mask: None,
             active_stage: 0,
             report_rate_hz: 1000,
             debounce_ms: 4,
@@ -299,27 +309,64 @@ impl Profile {
         enabled_stage_count(&self.dpi_stages) > 0
     }
 
-    /// Bağımsız Y DPI açıksa her fiziksel yuva için etkin Y DPI listesini döndürür (`0` = X'i izler).
+    /// Arayüzde bağımsız X/Y DPI anahtarının açık olup olmadığı.
+    pub fn is_xy_dpi_independent(&self) -> bool {
+        self.xy_dpi.unwrap_or(!self.dpi_stages_y.is_empty())
+    }
+
+    /// Donanıma yazılacak hedef Y DPI listesi:
+    /// - `None` (ve `dpi_stages_y` boş): dokunulmamış eski profil -> `None` (donanım Y korunur).
+    /// - `Some(false)`: açıkça bağlı X=Y -> `Some(dpi_stages.clone())` (`0` boşluklar dahil).
+    /// - `Some(true)` (veya `dpi_stages_y` dolu): her açık yuvada `0` -> `X`, diğerleri yuvarlanmış `Y`.
     pub fn effective_stages_y(&self) -> Option<Vec<u32>> {
-        if self.dpi_stages_y.is_empty() {
+        match self.xy_dpi {
+            None if self.dpi_stages_y.is_empty() => None,
+            Some(false) => Some(self.dpi_stages.clone()),
+            Some(true) | None => Some(
+                self.dpi_stages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| {
+                        if x == 0 {
+                            0
+                        } else {
+                            match self.dpi_stages_y.get(i).copied().unwrap_or(0) {
+                                0 => x,
+                                y => apex_proto::round_dpi(y),
+                            }
+                        }
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Etkin renk geçersiz kılma bit maskesi (`0..8`).
+    pub fn effective_color_mask(&self) -> u8 {
+        self.stage_color_mask.unwrap_or_else(|| {
+            if self.stage_colors.is_empty() {
+                0
+            } else {
+                ((1u16 << self.stage_colors.len().min(MAX_STAGES)) - 1) as u8
+            }
+        })
+    }
+
+    /// Donanıma yazılacak yuva bazlı RGB geçersiz kılmaları; dokunulmamış yuvalar `None` kalır.
+    pub fn effective_color_overrides(&self) -> Option<[Option<[u8; 3]>; MAX_STAGES]> {
+        let mask = self.effective_color_mask();
+        if mask == 0 {
             return None;
         }
-        Some(
-            self.dpi_stages
-                .iter()
-                .enumerate()
-                .map(|(i, &x)| {
-                    if x == 0 {
-                        0
-                    } else {
-                        match self.dpi_stages_y.get(i).copied().unwrap_or(0) {
-                            0 => x,
-                            y => apex_proto::round_dpi(y),
-                        }
-                    }
-                })
-                .collect(),
-        )
+        let mut out = [None; MAX_STAGES];
+        for (i, slot) in out.iter_mut().enumerate() {
+            if (mask & (1u8 << i)) != 0 {
+                if let Some(&rgb) = self.stage_colors.get(i) {
+                    *slot = Some(rgb);
+                }
+            }
+        }
+        out.iter().any(Option::is_some).then_some(out)
     }
 }
 
@@ -515,6 +562,9 @@ impl Config {
                     Locale::Tr => format!("Profil '{name}': en fazla {MAX_STAGES} DPI kademesi kullanılır"),
                 });
             }
+            if p.xy_dpi == Some(false) && !p.dpi_stages_y.is_empty() {
+                p.dpi_stages_y.clear();
+            }
             if !p.dpi_stages_y.is_empty() {
                 let mut fixed_y = Vec::with_capacity(p.dpi_stages.len());
                 for (i, &x) in p.dpi_stages.iter().enumerate() {
@@ -542,13 +592,17 @@ impl Config {
             }
             if !p.stage_colors.is_empty() {
                 let before_cols = p.stage_colors.clone();
-                p.stage_colors.truncate(p.dpi_stages.len());
-                while p.stage_colors.len() < p.dpi_stages.len() {
-                    let idx = p.stage_colors.len();
-                    p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[idx]);
+                if p.stage_color_mask.is_some() {
+                    p.stage_colors.truncate(MAX_STAGES);
+                } else {
+                    p.stage_colors.truncate(p.dpi_stages.len());
+                    while p.stage_colors.len() < p.dpi_stages.len() {
+                        let idx = p.stage_colors.len();
+                        p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[idx]);
+                    }
                 }
                 if p.stage_colors != before_cols {
-                    let count = p.dpi_stages.len();
+                    let count = p.stage_colors.len();
                     w.push(match locale() {
                         Locale::En => format!(
                             "Profile '{name}': DPI stage colors aligned to stage count ({count})"

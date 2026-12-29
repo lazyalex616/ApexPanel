@@ -141,12 +141,6 @@ msgstr "档位 {} DPI"
 msgid "Disabled"
 msgstr "已关闭"
 
-msgid "Stage {}: remove"
-msgstr "档位 {}：移除"
-
-msgid "Stage {}: enable"
-msgstr "档位 {}：启用"
-
 msgid "Add stage"
 msgstr "添加档位"
 

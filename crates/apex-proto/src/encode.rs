@@ -75,7 +75,7 @@ pub struct Options1Change {
     pub active_stage: Option<u8>,
     pub stages: Option<Vec<u32>>,
     pub stages_y: Option<Vec<u32>>,
-    pub colors: Option<Vec<[u8; 3]>>,
+    pub colors: Option<[Option<[u8; 3]>; MAX_DPI_STAGES]>,
 }
 
 fn finish(mut p: Packet) -> Packet {
@@ -161,11 +161,6 @@ pub fn set_options1(get_reply: &[u8; 64], ch: &Options1Change) -> Result<Packet,
             }
         }
     }
-    if let Some(cols) = ch.colors.as_deref() {
-        if cols.len() > MAX_DPI_STAGES {
-            return Err(EncodeError::TooManyStages);
-        }
-    }
     if enabled_stage_count(stages) == 0
         || usize::from(active) >= stages.len()
         || stages[usize::from(active)] == 0
@@ -197,9 +192,11 @@ pub fn set_options1(get_reply: &[u8; 64], ch: &Options1Change) -> Result<Packet,
         p.0[8..40].copy_from_slice(&get_reply[8..40]);
     }
     p.0[40..64].copy_from_slice(&get_reply[40..64]);
-    if let Some(cols) = ch.colors.as_deref() {
+    if let Some(cols) = &ch.colors {
         for (i, rgb) in cols.iter().enumerate() {
-            p.0[40 + 3 * i..43 + 3 * i].copy_from_slice(rgb);
+            if let Some(rgb) = rgb {
+                p.0[40 + 3 * i..43 + 3 * i].copy_from_slice(rgb);
+            }
         }
     }
     Ok(finish(p))
