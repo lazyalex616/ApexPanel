@@ -3,7 +3,9 @@
 
 use super::client::ClientError;
 use super::model::{self, Drag, EditState};
-use super::{filedlg, view, AppWindow, ScreenState, ScreenThumb, Shell, ShellState};
+use super::{
+    filedlg, view, AppWindow, ScreenState, ScreenTemplateRow, ScreenThumb, Shell, ShellState,
+};
 use crate::ipc::{PipeRequest, ScreenStatus, StatusData};
 use apex_proto::screen::Rect;
 use apex_screen::{Background, Design, Fit, GifQuality, Renderer, Values, WidgetKind};
@@ -108,6 +110,7 @@ struct Placement {
 pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
     let g = win.global::<ScreenState>();
     set_thumbs(&g, &[]);
+    g.set_templates(ModelRc::new(VecModel::<ScreenTemplateRow>::default()));
 
     let s = sh.clone();
     g.on_shown(move || {
@@ -200,7 +203,7 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
             return;
         };
         let text = if kind == WidgetKind::Text {
-            "Metin".into()
+            crate::i18n::pick("Text", "文字", "Metin").into()
         } else {
             String::new()
         };
@@ -366,7 +369,14 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
                 }
             }
             SubmitVerdict::NoStand => {
-                s.info("Stand bağlı değil; bağlanınca gönderebilirsiniz.", true);
+                s.info(
+                    crate::i18n::pick(
+                        "Dock disconnected; connect it to upload.",
+                        "底座未连接，连接后即可发送。",
+                        "Stand bağlı değil; bağlanınca gönderebilirsiniz.",
+                    ),
+                    true,
+                );
             }
             SubmitVerdict::Busy | SubmitVerdict::NotReady => {}
         }
@@ -395,8 +405,11 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
         edit(&s, |st| st.set_auto(on, slot));
         if on && !was_on {
             s.info(
-                "Uyarı: kendiliğinden güncelleme ekranın kalıcı belleğine yazar ve ömrünü \
-                 kısaltır (günde en çok 24 kez). \"Kaydet\" ile etkinleşir.",
+                crate::i18n::pick(
+                    "Warning: auto-update writes to the dock's flash memory and wears it over time (up to 24 times/day). Click \"Save\" to enable.",
+                    "提示：自动刷新会写入底座闪存并消耗写入寿命（每天最多 24 次），点击“保存”后生效。",
+                    "Uyarı: kendiliğinden güncelleme ekranın kalıcı belleğine yazar ve ömrünü kısaltır (günde en çok 24 kez). \"Kaydet\" ile etkinleşir.",
+                ),
                 true,
             );
         }
@@ -416,8 +429,22 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
     g.on_clock_now(move || {
         s.request(PipeRequest::ClockSync, |sh, res| {
             match Shell::ok_data(res) {
-                Ok(_) => sh.info("Standın saati eşitlendi.", false),
-                Err(e) => sh.info(format!("Saat eşitlenemedi: {e}"), true),
+                Ok(_) => sh.info(
+                    crate::i18n::pick(
+                        "Dock clock synchronized.",
+                        "已同步底座时间。",
+                        "Standın saati eşitlendi.",
+                    ),
+                    false,
+                ),
+                Err(e) => {
+                    let msg = match crate::i18n::locale() {
+                        crate::i18n::Locale::En => format!("Could not sync clock: {e}"),
+                        crate::i18n::Locale::ZhCn => format!("无法同步时间：{e}"),
+                        crate::i18n::Locale::Tr => format!("Saat eşitlenemedi: {e}"),
+                    };
+                    sh.info(msg, true);
+                }
             }
         });
     });
@@ -535,6 +562,221 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
         }
         sync_send(&s);
     });
+    let s = sh.clone();
+    g.on_picture_crisp_toggled(move |on| {
+        if screen_locked(&s) {
+            return;
+        }
+        let mut legacy_irreversible = false;
+        edit(&s, |st| {
+            let i = st.picture_design();
+            st.edit_screen(|c| {
+                c.designs[i].background.crisp = on;
+                if let Some(p) = &mut c.designs[i].background.image {
+                    let cur = Path::new(p.as_str());
+                    if let Some(dir) = cur.parent() {
+                        if let Some(switched) =
+                            crate::screen_store::resolve_cached_variant(dir, cur, on)
+                        {
+                            *p = switched.to_string_lossy().into_owned();
+                        } else if on && crate::screen_store::is_irreversible_smooth_cache(cur) {
+                            legacy_irreversible = true;
+                        }
+                    }
+                }
+            });
+        });
+        if legacy_irreversible {
+            s.info(
+                crate::i18n::pick(
+                    "Cached image was previously downscaled; re-select the original file above for full crisp QR sharpness.",
+                    "当前缓存图片此前已平滑缩放；如需完整锐利二维码效果，请在上方重新选择原图。",
+                    "Önbellekteki görsel daha önce yumuşatılarak küçültülmüş; tam keskin QR için üstten özgün dosyayı yeniden seçin.",
+                ),
+                false,
+            );
+        }
+    });
+    let s = sh.clone();
+    g.on_export_png(move || {
+        if screen_locked(&s) {
+            return;
+        }
+        let rgb = match export_current_rgb(&s) {
+            Ok(rgb) => rgb,
+            Err(e) => {
+                s.info(e, true);
+                return;
+            }
+        };
+        let base_name = if is_gif(&s) {
+            s.screen
+                .gif
+                .borrow()
+                .as_ref()
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| "preview".into())
+        } else {
+            s.state
+                .borrow()
+                .design()
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "screen".into())
+        };
+        let suggested = filedlg::sanitize_suggested_filename(&base_name, "screen-128x128", "png");
+        let Some(dst) = filedlg::save_png(filedlg::active_window(), &suggested) else {
+            return;
+        };
+        match write_png_128(Path::new(&dst), &rgb) {
+            Ok(()) => {
+                let msg = match crate::i18n::locale() {
+                    crate::i18n::Locale::En => format!("Exported 128×128 PNG to {dst}"),
+                    crate::i18n::Locale::ZhCn => format!("已导出 128×128 PNG：{dst}"),
+                    crate::i18n::Locale::Tr => format!("128×128 PNG dışa aktarıldı: {dst}"),
+                };
+                s.info(msg, false);
+            }
+            Err(e) => s.info(e, true),
+        }
+    });
+    let s = sh.clone();
+    g.on_template_saved(move |name| {
+        if screen_locked(&s) {
+            return;
+        }
+        let Some(win) = s.win.upgrade() else {
+            return;
+        };
+        let (prev_screen, prev_selected, prev_widget) = {
+            let st = s.state.borrow();
+            (
+                st.cfg.screen.clone(),
+                st.selected_design.clone(),
+                st.screen_widget,
+            )
+        };
+        let saved_name = match s.state.borrow_mut().save_design_as(name.as_str()) {
+            Ok(n) => n,
+            Err(e) => {
+                win.global::<ScreenState>().set_template_error(e.into());
+                return;
+            }
+        };
+        win.global::<ScreenState>().set_template_error("".into());
+        s.save_screen_then(move |sh, ok| {
+            if ok {
+                if let Some(win) = sh.win.upgrade() {
+                    let g = win.global::<ScreenState>();
+                    g.set_template_error("".into());
+                    g.set_template_draft("".into());
+                }
+                clear_gif_selection(sh);
+                sh.refresh_all();
+                let msg = match crate::i18n::locale() {
+                    crate::i18n::Locale::En => format!("Saved template \"{saved_name}\"."),
+                    crate::i18n::Locale::ZhCn => format!("已保存屏幕模板“{saved_name}”。"),
+                    crate::i18n::Locale::Tr => format!("\"{saved_name}\" şablonu kaydedildi."),
+                };
+                sh.info(msg, false);
+            } else {
+                {
+                    let mut st = sh.state.borrow_mut();
+                    st.cfg.screen = prev_screen;
+                    st.selected_design = prev_selected;
+                    st.screen_widget = prev_widget;
+                    st.dirty = st.cfg != st.saved;
+                }
+                if let Some(win) = sh.win.upgrade() {
+                    let err_txt = {
+                        let b = sh.banner.borrow();
+                        if b.1 && !b.0.is_empty() {
+                            b.0.clone()
+                        } else {
+                            crate::i18n::pick(
+                                "Could not save template; please try again.",
+                                "无法保存模板，请重试。",
+                                "Şablon kaydedilemedi; yeniden deneyin.",
+                            )
+                            .into()
+                        }
+                    };
+                    win.global::<ScreenState>().set_template_error(err_txt.into());
+                }
+                sh.refresh_all();
+            }
+        });
+    });
+    let s = sh.clone();
+    g.on_template_selected(move |i| {
+        if screen_locked(&s) {
+            return;
+        }
+        let idx = usize::try_from(i).unwrap_or(usize::MAX);
+        let switched = s.state.borrow_mut().select_design(idx);
+        if switched {
+            *s.screen.picture_name.borrow_mut() = None;
+            clear_gif_selection(&s);
+            if let Some(win) = s.win.upgrade() {
+                win.global::<ScreenState>().set_template_error("".into());
+            }
+            s.refresh_all();
+        }
+    });
+    let s = sh.clone();
+    g.on_template_deleted(move |i| {
+        if screen_locked(&s) {
+            return;
+        }
+        let idx = usize::try_from(i).unwrap_or(usize::MAX);
+        let (prev_screen, prev_selected, prev_widget) = {
+            let st = s.state.borrow();
+            (
+                st.cfg.screen.clone(),
+                st.selected_design.clone(),
+                st.screen_widget,
+            )
+        };
+        if let Err(e) = s.state.borrow_mut().delete_design_at(idx) {
+            if let Some(win) = s.win.upgrade() {
+                win.global::<ScreenState>().set_template_error(e.into());
+            }
+            return;
+        }
+        s.save_screen_then(move |sh, ok| {
+            if ok {
+                *sh.screen.picture_name.borrow_mut() = None;
+                if let Some(win) = sh.win.upgrade() {
+                    win.global::<ScreenState>().set_template_error("".into());
+                }
+                sh.refresh_all();
+            } else {
+                {
+                    let mut st = sh.state.borrow_mut();
+                    st.cfg.screen = prev_screen;
+                    st.selected_design = prev_selected;
+                    st.screen_widget = prev_widget;
+                    st.dirty = st.cfg != st.saved;
+                }
+                if let Some(win) = sh.win.upgrade() {
+                    let err_txt = {
+                        let b = sh.banner.borrow();
+                        if b.1 && !b.0.is_empty() {
+                            b.0.clone()
+                        } else {
+                            crate::i18n::pick(
+                                "Could not delete template; please try again.",
+                                "无法删除模板，请重试。",
+                                "Şablon silinemedi; yeniden deneyin.",
+                            )
+                            .into()
+                        }
+                    };
+                    win.global::<ScreenState>().set_template_error(err_txt.into());
+                }
+                sh.refresh_all();
+            }
+        });
+    });
 
     let s = sh.clone();
     win.window().on_winit_window_event(move |_, event| {
@@ -591,6 +833,19 @@ pub fn refresh(sh: &Shell, win: &AppWindow, st: &EditState, ready: bool) {
     g.set_auto_on(cfg.auto_design.is_some());
     g.set_clock_sync(cfg.clock_sync);
     let picture = st.design();
+    let active_design_name = picture.map(|d| d.name.as_str()).unwrap_or("");
+    let raw_designs: Vec<String> = cfg.designs.iter().map(|d| d.name.clone()).collect();
+    let tpl_rows: Vec<ScreenTemplateRow> = cfg
+        .designs
+        .iter()
+        .map(|d| ScreenTemplateRow {
+            name: crate::i18n::display_design_name(&d.name, &raw_designs).into(),
+            selected: !g.get_show_gif() && d.name == active_design_name,
+            is_auto: cfg.auto_design.as_deref() == Some(d.name.as_str()),
+        })
+        .collect();
+    super::sync_model(g.get_templates(), &tpl_rows);
+    g.set_picture_crisp(picture.is_some_and(|d| d.background.crisp));
     let image = picture.and_then(|d| d.background.image.as_deref());
     g.set_has_picture(image.is_some() || picture.is_some_and(|d| !d.widgets.is_empty()));
     let name = if g.get_show_gif() {
@@ -602,9 +857,7 @@ pub fn refresh(sh: &Shell, win: &AppWindow, st: &EditState, ready: bool) {
     match image {
         Some(p) => {
             if sh.screen.picture_path.borrow().as_deref() != Some(p) {
-                let dims = apex_screen::load_image(Path::new(p))
-                    .ok()
-                    .map(|img| (img.width(), img.height()));
+                let dims = apex_screen::image_dimensions(Path::new(p)).ok();
                 sh.screen.picture_size.set(dims);
                 *sh.screen.picture_path.borrow_mut() = Some(p.to_string());
             }
@@ -692,6 +945,7 @@ pub fn on_status(sh: &Rc<Shell>, st: &StatusData, recovered: bool) {
             .dpi_stages
             .get(usize::from(st.active_stage))
             .copied()
+            .filter(|&v| v != 0)
             .or(live.dpi);
         if !st.active_profile.is_empty() {
             live.profile.clone_from(&st.active_profile);
@@ -794,6 +1048,64 @@ fn render(renderer: &mut Renderer, design: &Design, values: &Values) -> (Image, 
     let out = renderer.render(design, values);
     let buffer = SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(&out.rgb, 128, 128);
     (Image::from_rgb8(buffer), out.warnings.join("\n"))
+}
+
+pub(crate) fn export_current_rgb(sh: &Shell) -> Result<Vec<u8>, String> {
+    if is_gif(sh) {
+        let gif = sh.screen.gif.borrow();
+        let state = gif.as_ref().ok_or_else(|| {
+            crate::i18n::pick(
+                "No image selected to export",
+                "当前没有可导出的画面",
+                "Dışa aktarılacak görüntü yok",
+            )
+            .to_string()
+        })?;
+        let first = state.first.as_ref().ok_or_else(|| {
+            crate::i18n::pick(
+                "GIF preview is still loading",
+                "GIF 预览正在加载中",
+                "GIF önizlemesi henüz hazır değil",
+            )
+            .to_string()
+        })?;
+        return Ok(apex_screen::render_placed(
+            first,
+            [0, 0, 0],
+            state.fit,
+            state.zoom,
+            state.offset_x,
+            state.offset_y,
+        ));
+    }
+    let st = sh.state.borrow();
+    let design = st.design().ok_or_else(|| {
+        crate::i18n::pick(
+            "No image selected to export",
+            "当前没有可导出的画面",
+            "Dışa aktarılacak görüntü yok",
+        )
+        .to_string()
+    })?;
+    let values = sh.screen.live.borrow();
+    let mut slot = sh.screen.renderer.borrow_mut();
+    if slot.is_none() {
+        *slot = Some(Renderer::new()?);
+    }
+    Ok(slot.as_mut().unwrap().render(design, &values).rgb)
+}
+
+pub(crate) fn write_png_128(path: &Path, rgb: &[u8]) -> Result<(), String> {
+    if rgb.len() != 128 * 128 * 3 {
+        return Err("invalid 128x128 RGB buffer".into());
+    }
+    image::save_buffer(path, rgb, 128, 128, image::ExtendedColorType::Rgb8).map_err(|e| {
+        match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Could not export PNG: {e}"),
+            crate::i18n::Locale::ZhCn => format!("无法导出 PNG：{e}"),
+            crate::i18n::Locale::Tr => format!("PNG dışa aktarılamadı: {e}"),
+        }
+    })
 }
 
 /// GIF önizlemesi: ilk karenin bellekteki kopyası, cihaza gidecek kareyle aynı
@@ -1129,13 +1441,14 @@ fn choice_of(fit: Fit) -> i32 {
     i32::from(fit == Fit::Contain)
 }
 
-/// Seçilen resmin gösterilecek adı; kopyalanmış dosyanın özet adı gösterilmez.
 fn picture_label(chosen: Option<&str>, path: &str) -> String {
     match chosen {
         Some(name) => name.to_string(),
         None => Some(file_name(path))
             .filter(|n| !n.starts_with("img-"))
-            .unwrap_or_else(|| "Kayıtlı resim".into()),
+            .unwrap_or_else(|| {
+                crate::i18n::pick("Saved image", "已保存图片", "Kayıtlı resim").into()
+            }),
     }
 }
 
@@ -1231,7 +1544,12 @@ fn choose_gif(sh: &Shell, path: String) {
     g.set_gif_preview(Image::default());
     sync_send(sh);
     if let Err(e) = spawn_gif_analysis(gen, path, Arc::clone(&sh.screen.gif_gen)) {
-        reject_gif_selection(sh, format!("GIF açılamadı: {e}"));
+        let msg = match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Could not open GIF: {e}"),
+            crate::i18n::Locale::ZhCn => format!("无法打开 GIF：{e}"),
+            crate::i18n::Locale::Tr => format!("GIF açılamadı: {e}"),
+        };
+        reject_gif_selection(sh, msg);
     }
 }
 
@@ -1373,7 +1691,12 @@ fn apply_gif_event(event: GifEvent) {
                     GifDoneAction::RejectLocked => {
                         reject_gif_selection(
                             &sh,
-                            "GIF değiştirilemedi: gönderim ya da silme sürüyor.".into(),
+                            crate::i18n::pick(
+                                "Could not change GIF: upload or erase is in progress.",
+                                "无法更换 GIF：当前正在上传或清空闪存。",
+                                "GIF değiştirilemedi: gönderim ya da silme sürüyor.",
+                            )
+                            .into(),
                         );
                     }
                     GifDoneAction::SwitchToStatic => {
@@ -1413,7 +1736,14 @@ fn apply_gif_event(event: GifEvent) {
                         sync_send(&sh);
                     }
                 },
-                Err(e) => reject_gif_selection(&sh, format!("GIF açılamadı: {e}")),
+                Err(e) => {
+                    let msg = match crate::i18n::locale() {
+                        crate::i18n::Locale::En => format!("Could not open GIF: {e}"),
+                        crate::i18n::Locale::ZhCn => format!("无法打开 GIF：{e}"),
+                        crate::i18n::Locale::Tr => format!("GIF açılamadı: {e}"),
+                    };
+                    reject_gif_selection(&sh, msg);
+                }
             }
         }
     }
@@ -1467,9 +1797,17 @@ fn is_screen_busy(busy: bool, sending: bool) -> bool {
 
 fn busy_media_message(erasing: bool) -> &'static str {
     if erasing {
-        "Silme işlemi sürerken resim değiştirilemez."
+        crate::i18n::pick(
+            "Cannot change image while erasing dock memory.",
+            "正在清空底座闪存，暂不可更换图片。",
+            "Silme işlemi sürerken resim değiştirilemez.",
+        )
     } else {
-        "Gönderim sürerken resim değiştirilemez."
+        crate::i18n::pick(
+            "Cannot change image while upload is in progress.",
+            "正在上传到底座，暂不可更换图片。",
+            "Gönderim sürerken resim değiştirilemez.",
+        )
     }
 }
 
@@ -1548,7 +1886,14 @@ fn drop_file(sh: &Shell, path: &Path) {
         MediaDrop::Ignore => {}
         MediaDrop::Busy => sh.info(busy_media_message(g.get_erasing()), false),
         MediaDrop::Unsupported => {
-            sh.info("Yalnızca png, jpg ve gif dosyaları kullanılabilir.", true);
+            sh.info(
+                crate::i18n::pick(
+                    "Only PNG, JPG, and GIF files are supported.",
+                    "仅支持 PNG、JPG 与 GIF 格式文件。",
+                    "Yalnızca png, jpg ve gif dosyaları kullanılabilir.",
+                ),
+                true,
+            );
         }
         MediaDrop::Accept => choose_media(sh, path.to_string_lossy().into_owned()),
     }
@@ -1631,7 +1976,14 @@ pub fn on_status_unavailable(sh: &Shell) {
         w.global::<ScreenState>().set_erasing(false);
     }
     set_busy(sh, false, 0);
-    sh.info("Arka plan bağlantısı koptu; işlem yarıda kalmış olabilir.", true);
+    sh.info(
+        crate::i18n::pick(
+            "Background connection lost; the operation may have been interrupted.",
+            "后台服务连接已断开，操作可能未完成。",
+            "Arka plan bağlantısı koptu; işlem yarıda kalmış olabilir.",
+        ),
+        true,
+    );
 }
 
 /// Gönderim/silme sürerken ekran düzenlemeleri kilitlidir.
@@ -1741,17 +2093,26 @@ pub(super) fn sync_send(sh: &Shell) {
         match gif.as_ref() {
             Some(s) if g.get_gif_chosen() => {
                 if s.loading {
-                    (
-                        format!("{} · hesaplanıyor…", s.name),
-                        "hesaplanıyor…".into(),
-                    )
+                    let calc = crate::i18n::pick("analyzing…", "正在解析…", "hesaplanıyor…");
+                    (format!("{} · {calc}", s.name), calc.into())
                 } else if let Some(counts) = s.counts {
                     let count = counts[idx];
                     let ms = gif_estimate_for(s, counts)[idx];
-                    (
-                        format!("{} · {} kare", s.name, count),
-                        format!("{count} kare · {} sürer", view::duration_text(ms)),
-                    )
+                    let dur = view::duration_text(ms);
+                    match crate::i18n::locale() {
+                        crate::i18n::Locale::En => (
+                            format!("{} · {count} frames", s.name),
+                            format!("{count} frames · takes {dur}"),
+                        ),
+                        crate::i18n::Locale::ZhCn => (
+                            format!("{} · {count} 帧", s.name),
+                            format!("{count} 帧 · 耗时{dur}"),
+                        ),
+                        crate::i18n::Locale::Tr => (
+                            format!("{} · {count} kare", s.name),
+                            format!("{count} kare · {dur} sürer"),
+                        ),
+                    }
                 } else {
                     (String::new(), String::new())
                 }
@@ -1784,7 +2145,14 @@ fn submit(sh: &Rc<Shell>, req: PipeRequest) {
     ) {
         SubmitVerdict::Allow => {}
         SubmitVerdict::NoStand => {
-            sh.info("Stand bağlı değil; işlem gönderilmedi.", true);
+            sh.info(
+                crate::i18n::pick(
+                    "Dock disconnected; action was not sent.",
+                    "底座未连接，操作未发送。",
+                    "Stand bağlı değil; işlem gönderilmedi.",
+                ),
+                true,
+            );
             return;
         }
         SubmitVerdict::Busy | SubmitVerdict::NotReady => return,
@@ -1817,7 +2185,15 @@ fn transmit(sh: &Rc<Shell>, req: PipeRequest) {
     if !sh.stand_connected() {
         sh.screen.sending.set(false);
         set_busy(sh, false, 0);
-        set_result(sh, "Gönderilemedi: stand bağlı değil.", true);
+        set_result(
+            sh,
+            crate::i18n::pick(
+                "Upload failed: dock disconnected.",
+                "发送失败：底座未连接。",
+                "Gönderilemedi: stand bağlı değil.",
+            ),
+            true,
+        );
         return;
     }
     sh.screen
@@ -1835,21 +2211,45 @@ fn transmit(sh: &Rc<Shell>, req: PipeRequest) {
             Err(e) => match e.strip_prefix("onay_gerekli:") {
                 Some(n) => ask(
                     wear_ok(req),
-                    format!("Bugün {n} kez yazıldı; bellek yıpranıyor. Yine de gönderilsin mi?"),
+                    match crate::i18n::locale() {
+                        crate::i18n::Locale::En => {
+                            format!("Written {n} times today; flash memory wears over time. Send anyway?")
+                        }
+                        crate::i18n::Locale::ZhCn => {
+                            format!("今日已写入 {n} 次，频繁写入会损耗闪存寿命。确定继续发送？")
+                        }
+                        crate::i18n::Locale::Tr => {
+                            format!("Bugün {n} kez yazıldı; bellek yıpranıyor. Yine de gönderilsin mi?")
+                        }
+                    },
                 ),
                 None => {
                     set_busy(sh, false, 0);
-                    set_result(sh, &format!("Gönderilemedi: {e}"), true);
+                    let msg = match crate::i18n::locale() {
+                        crate::i18n::Locale::En => format!("Upload failed: {e}"),
+                        crate::i18n::Locale::ZhCn => format!("发送失败：{e}"),
+                        crate::i18n::Locale::Tr => format!("Gönderilemedi: {e}"),
+                    };
+                    set_result(sh, &msg, true);
                 }
             },
-            Ok(d) if d["unchanged"] == true => ask(
-                force_same(req),
-                format!(
-                    "Bu içerik zaten gönderilmişti, yazılmadı (bugün {} yazma). Yine de \
-                     gönderilsin mi?",
-                    sh.screen.writes_today.get()
-                ),
-            ),
+            Ok(d) if d["unchanged"] == true => {
+                let today = sh.screen.writes_today.get();
+                ask(
+                    force_same(req),
+                    match crate::i18n::locale() {
+                        crate::i18n::Locale::En => format!(
+                            "This content was already uploaded and was skipped ({today} writes today). Send anyway?"
+                        ),
+                        crate::i18n::Locale::ZhCn => format!(
+                            "底座上已是相同内容，本次已跳过写入（今日已写 {today} 次）。确定重新发送？"
+                        ),
+                        crate::i18n::Locale::Tr => format!(
+                            "Bu içerik zaten gönderilmişti, yazılmadı (bugün {today} yazma). Yine de gönderilsin mi?"
+                        ),
+                    },
+                )
+            }
             Ok(d) => {
                 let warnings: Vec<String> =
                     serde_json::from_value(d["warnings"].clone()).unwrap_or_default();
@@ -1915,9 +2315,13 @@ fn apply_status(sh: &Shell, st: ScreenStatus) {
     }
     if finished && st.error.is_none() {
         let done = if erased {
-            "Ekran temizlendi."
+            crate::i18n::pick("Screen cleared.", "底座屏幕已清空。", "Ekran temizlendi.")
         } else {
-            "✓ Gönderildi. Standın tuşuyla resim ekranına geçin."
+            crate::i18n::pick(
+                "✓ Sent. Press the dock button to switch to the image screen.",
+                "✓ 已发送。按底座底部按键可切换到自定义画面。",
+                "✓ Gönderildi. Standın tuşuyla resim ekranına geçin.",
+            )
         };
         set_result(sh, done, false);
     }
@@ -1926,10 +2330,17 @@ fn apply_status(sh: &Shell, st: ScreenStatus) {
 }
 
 fn write_info(st: &ScreenStatus) -> String {
-    format!(
-        "Bugün {} yazma · toplam {}.",
-        st.writes_today, st.writes_total
-    )
+    match crate::i18n::locale() {
+        crate::i18n::Locale::En => {
+            format!("{} writes today · {} total.", st.writes_today, st.writes_total)
+        }
+        crate::i18n::Locale::ZhCn => {
+            format!("今日已写 {} 次 · 累计 {} 次。", st.writes_today, st.writes_total)
+        }
+        crate::i18n::Locale::Tr => {
+            format!("Bugün {} yazma · toplam {}.", st.writes_today, st.writes_total)
+        }
+    }
 }
 
 /// Küçük resimleri yalnızca dosyalar değiştiyse yeniden okur.
@@ -2169,29 +2580,7 @@ mod tests {
         assert_eq!(gif_done_action(1, true), GifDoneAction::RejectLocked);
     }
 
-    thread_local! {
-        static TEST_WIN: RefCell<Option<Rc<slint::platform::software_renderer::MinimalSoftwareWindow>>> =
-            const { RefCell::new(None) };
-    }
-
-    struct TestPlatform;
-
-    impl slint::platform::Platform for TestPlatform {
-        fn create_window_adapter(
-            &self,
-        ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
-            let win = slint::platform::software_renderer::MinimalSoftwareWindow::new(
-                slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
-            );
-            win.set_size(slint::PhysicalSize::new(960, 640));
-            TEST_WIN.with(|w| *w.borrow_mut() = Some(win.clone()));
-            Ok(win)
-        }
-    }
-
-    fn init_test_platform() {
-        let _ = slint::platform::set_platform(Box::new(TestPlatform));
-    }
+    use super::super::test_platform::init as init_test_platform;
 
     fn test_shell_with_pipe(win: &AppWindow, pipe_name: String) -> Rc<Shell> {
         use super::super::bridge::Bridge;
@@ -2834,5 +3223,140 @@ mod tests {
         );
         assert_eq!(g.get_send_tone(), 3);
         assert!(g.get_send_text().as_str().contains("Saat eşitlenemedi"));
+    }
+
+    #[test]
+    fn screen_templates_crisp_toggle_and_128x128_png_export_work_offline() {
+        use crate::ipc::PipeResponse;
+
+        super::super::test_platform::init();
+        let win = AppWindow::new().unwrap();
+        let sh = test_shell(&win);
+        sh.loaded.set(true);
+        install(&sh, &win);
+        sh.refresh_all();
+
+        let ack_screen_save = |sh: &Rc<Shell>| {
+            let sent = sh.inflight.borrow().clone().expect("inflight screen save");
+            let id = *sh.pending.borrow().keys().max().unwrap();
+            let cb = sh.pending.borrow_mut().remove(&id).unwrap();
+            cb(
+                sh,
+                Ok(PipeResponse::ok(serde_json::json!({
+                    "config": sent,
+                    "warnings": [],
+                    "config_revision": 2
+                }))),
+            );
+        };
+
+        // Add overlay widget, enable crisp QR mode, and save as two named templates.
+        sh.state.borrow_mut().chip_clicked(WidgetKind::Dpi, String::new());
+        win.global::<ScreenState>().invoke_picture_crisp_toggled(true);
+        win.global::<ScreenState>().invoke_template_saved("QR Kartı".into());
+        ack_screen_save(&sh);
+        assert_eq!(sh.state.borrow().selected_design, "QR Kartı");
+        assert!(sh.state.borrow().design().unwrap().background.crisp);
+
+        sh.state.borrow_mut().chip_clicked(WidgetKind::Date, String::new());
+        win.global::<ScreenState>().invoke_template_saved("Pano 2".into());
+        ack_screen_save(&sh);
+        assert_eq!(sh.state.borrow().design_names(), vec!["Resim", "QR Kartı", "Pano 2"]);
+
+        // Switching back to template index 0 ("Resim") restores its untouched single-widget layout,
+        // while switching to index 1 ("QR Kartı") keeps its 2-widget edit.
+        win.global::<ScreenState>().invoke_template_selected(0);
+        assert_eq!(sh.state.borrow().selected_design, "Resim");
+        assert_eq!(sh.state.borrow().design().unwrap().widgets.len(), 1);
+        win.global::<ScreenState>().invoke_template_selected(1);
+        assert_eq!(sh.state.borrow().selected_design, "QR Kartı");
+        assert_eq!(sh.state.borrow().design().unwrap().widgets.len(), 2);
+
+        // Local 128×128 PNG export writes exact 128×128 image without any device I/O.
+        let rgb = export_current_rgb(&sh).unwrap();
+        let out_path =
+            std::env::temp_dir().join(format!("apexpanel-export-128-{}.png", std::process::id()));
+        write_png_128(&out_path, &rgb).unwrap();
+        let dims = apex_screen::image_dimensions(&out_path).unwrap();
+        let _ = std::fs::remove_file(&out_path);
+        assert_eq!(dims, (128, 128));
+
+        // Deleting a template updates the template model cleanly via hub persistence.
+        win.global::<ScreenState>().invoke_template_deleted(1);
+        ack_screen_save(&sh);
+        assert_eq!(sh.state.borrow().design_names(), vec!["Resim", "Pano 2"]);
+    }
+
+    #[test]
+    fn neon_fork_p1_2_screen_templates_persist_via_hub_and_keep_draft_on_failure() {
+        use crate::config::{Config, Profile};
+        use crate::ipc::PipeResponse;
+
+        super::super::test_platform::init();
+        let win = AppWindow::new().unwrap();
+        let sh = test_shell(&win);
+        sh.loaded.set(true);
+        install(&sh, &win);
+        {
+            let mut st = sh.state.borrow_mut();
+            let mut base = Config::default();
+            base.profiles.push(Profile::default());
+            *st = model::EditState::new(base);
+            // Make an unsaved mouse profile edit to verify screen-only template save excludes it!
+            st.cfg.profiles[0].report_rate_hz = 4000;
+            st.dirty = true;
+            st.chip_clicked(WidgetKind::Dpi, String::new());
+        }
+        sh.refresh_all();
+
+        let g = win.global::<ScreenState>();
+        g.set_template_draft("QR Kartı".into());
+        g.invoke_template_saved("QR Kartı".into());
+
+        assert!(
+            !sh.pending.borrow().is_empty(),
+            "saving a screen template must persist via hub SetConfig instead of staying in memory only"
+        );
+        // Sent config must preserve saved mouse settings (1000 Hz), NOT the unsaved 4000 Hz draft.
+        let sent_first = sh.inflight.borrow().clone().unwrap();
+        assert_eq!(sent_first.profiles[0].report_rate_hz, 1000);
+        assert_eq!(
+            g.get_template_draft().as_str(),
+            "QR Kartı",
+            "template draft must remain intact until hub SetConfig confirms persistence"
+        );
+
+        // 1. Hub save failure: rolls back template list, preserves draft "QR Kartı", surfaces error for retry.
+        let id1 = *sh.pending.borrow().keys().max().unwrap();
+        let cb1 = sh.pending.borrow_mut().remove(&id1).unwrap();
+        cb1(&sh, Ok(PipeResponse::err("Disk full")));
+        assert_eq!(g.get_template_draft().as_str(), "QR Kartı");
+        assert!(g.get_template_error().as_str().contains("Disk full"));
+        assert!(!sh.state.borrow().design_names().contains(&"QR Kartı".to_string()));
+
+        // 2. Retry succeeds: clears draft, persists to disk, survives Config::load reopen, preserves mouse 4000 Hz draft.
+        let draft = g.get_template_draft().to_string();
+        g.invoke_template_saved(draft.into());
+        let persisted = sh.inflight.borrow().clone().unwrap();
+        let id2 = *sh.pending.borrow().keys().max().unwrap();
+        let cb2 = sh.pending.borrow_mut().remove(&id2).unwrap();
+        cb2(
+            &sh,
+            Ok(PipeResponse::ok(serde_json::json!({
+                "config": persisted,
+                "warnings": [],
+                "config_revision": 3
+            }))),
+        );
+        assert_eq!(g.get_template_draft().as_str(), "");
+        assert_eq!(g.get_template_error().as_str(), "");
+        assert_eq!(sh.state.borrow().cfg.profiles[0].report_rate_hz, 4000);
+
+        let cfg_file = std::env::temp_dir().join(format!("apexpanel-tpl-reopen-{}.toml", std::process::id()));
+        persisted.save(&cfg_file).unwrap();
+        let (reopened_cfg, _) = Config::load(&cfg_file);
+        let _ = std::fs::remove_file(&cfg_file);
+        let reopened_st = model::EditState::new(reopened_cfg);
+        assert!(reopened_st.design_names().contains(&"QR Kartı".to_string()));
     }
 }

@@ -18,8 +18,8 @@ import { BatteryPage, BatteryState } from "pages/battery.slint";
 export { BatteryState }
 import { AboutPage, AboutRestoreDialog, AboutState } from "pages/about.slint";
 export { AboutState }
-import { ScreenPage, ScreenAdvancedDialog, ScreenEraseDialog, ScreenState, ScreenThumb } from "pages/screen.slint";
-export { ScreenState, ScreenThumb }
+import { ScreenPage, ScreenAdvancedDialog, ScreenEraseDialog, ScreenTemplatesDialog, ScreenState, ScreenThumb, ScreenTemplateRow } from "pages/screen.slint";
+export { ScreenState, ScreenThumb, ScreenTemplateRow }
 export { SetupWindow, SetupState } from "setup.slint";
 
 export component AppWindow inherits Window {
@@ -40,10 +40,11 @@ export component AppWindow inherits Window {
 
     property <bool> compact: root.width < 1046px || root.height < 552px;
 
-    // 0 yok, 1 profil ad girişi, 2 profil silme, 3 yedekten geri yükle, 4 ekran gelişmiş, 5 ekran silme.
+    // 0 yok, 1 profil ad girişi, 2 profil silme, 3 yedekten geri yükle, 4 ekran gelişmiş, 5 ekran silme, 6 ekran şablonları.
     property <int> modal-id: ProfilesState.dialog-mode == 4 ? 2
         : ProfilesState.dialog-mode != 0 ? 1
         : AboutState.restore-confirm ? 3
+        : ScreenState.overlay == 3 ? 6
         : ScreenState.overlay == 2 ? 5
         : ScreenState.overlay == 1 ? 4 : 0;
     property <int> open-modal: 0;
@@ -57,12 +58,14 @@ export component AppWindow inherits Window {
         if (self.open-modal == 3) { restore-popup.close(); }
         if (self.open-modal == 4) { screen-adv-popup.close(); }
         if (self.open-modal == 5) { screen-erase-popup.close(); }
+        if (self.open-modal == 6) { screen-tpl-popup.close(); }
         self.open-modal = self.modal-id;
         if (self.open-modal == 1) { profiles-input-popup.show(); }
         if (self.open-modal == 2) { profiles-delete-popup.show(); }
         if (self.open-modal == 3) { restore-popup.show(); }
         if (self.open-modal == 4) { screen-adv-popup.show(); }
         if (self.open-modal == 5) { screen-erase-popup.show(); }
+        if (self.open-modal == 6) { screen-tpl-popup.show(); }
     }
 
     changed modal-id => { self.sync-modal(); }
@@ -126,31 +129,31 @@ export component AppWindow inherits Window {
 
                     NavItem {
                         icon: "\u{E80F}";
-                        text: "Genel bakış";
+                        text: @tr("Overview");
                         selected: ShellState.page == 0;
                         clicked => { ShellState.select-page(0); }
                     }
                     NavItem {
                         icon: "\u{E962}";
-                        text: "Fare";
+                        text: @tr("Mouse");
                         selected: ShellState.page == 1;
                         clicked => { ShellState.select-page(1); }
                     }
                     NavItem {
                         icon: "\u{E765}";
-                        text: "Tuşlar";
+                        text: @tr("Buttons");
                         selected: ShellState.page == 2;
                         clicked => { ShellState.select-page(2); }
                     }
                     NavItem {
                         icon: "\u{E77B}";
-                        text: "Profiller";
+                        text: @tr("Profiles");
                         selected: ShellState.page == 3;
                         clicked => { ShellState.select-page(3); }
                     }
                     NavItem {
                         icon: "\u{E7F4}";
-                        text: "Ekran";
+                        text: @tr("Screen");
                         selected: ShellState.page == 4;
                         clicked => { ShellState.select-page(4); }
                     }
@@ -168,13 +171,13 @@ export component AppWindow inherits Window {
 
                     NavItem {
                         icon: "\u{E7ED}";
-                        text: "Bildirimler";
+                        text: @tr("Notifications");
                         selected: ShellState.page == 5;
                         clicked => { ShellState.select-page(5); }
                     }
                     NavItem {
                         icon: "\u{E713}";
-                        text: "Uygulama";
+                        text: @tr("Application");
                         selected: ShellState.page == 6;
                         clicked => { ShellState.select-page(6); }
                     }
@@ -233,7 +236,7 @@ export component AppWindow inherits Window {
                     padding-left: 12px;
                     padding-right: 12px;
                     Text {
-                        text: "Sürüm " + ShellState.version;
+                        text: @tr("Version {}", ShellState.version);
                         color: Theme.muted;
                         font-size: 12px;
                         overflow: elide;
@@ -260,10 +263,10 @@ export component AppWindow inherits Window {
             if ShellState.driver-conflict: Banner {
                 kind: 1;
                 text: ShellState.driver-leftover
-                    ? "Orijinal Ajazz programının arka plan süreci (iot_driver) açık kalmış; fare bu yüzden görünmüyor."
-                    : "Orijinal Ajazz programı çalışıyor — yazma durduruldu. Devam etmek için önce onu kapatın.";
+                    ? @tr("The official Ajazz background process (iot_driver) is still running, hiding the mouse.")
+                    : @tr("The official Ajazz app is running — writes are paused. Close it first to continue.");
                 if ShellState.driver-leftover: Button {
-                    text: "Süreci kapat";
+                    text: @tr("Close process");
                     clicked => { ShellState.kill-helper-clicked(); }
                 }
             }
@@ -273,11 +276,11 @@ export component AppWindow inherits Window {
                 kind: ShellState.banner-kind == 2 ? 2 : 0;
                 text: ShellState.banner-text;
                 if ShellState.banner-retry: Button {
-                    text: "Yeniden dene";
+                    text: @tr("Retry");
                     clicked => { ShellState.retry-clicked(); }
                 }
                 Button {
-                    text: "Kapat";
+                    text: @tr("Dismiss");
                     flat: true;
                     clicked => { ShellState.banner-dismissed(); }
                 }
@@ -316,17 +319,17 @@ export component AppWindow inherits Window {
                         horizontal-stretch: 1;
                     }
                     if ShellState.status-actions && ShellState.status-save: Button {
-                        text: "Kaydet";
+                        text: @tr("Save");
                         flat: true;
                         clicked => { ShellState.save-clicked(); }
                     }
                     if ShellState.status-actions && !ShellState.status-save: Button {
-                        text: "Yeniden dene";
+                        text: @tr("Retry");
                         flat: true;
                         clicked => { ShellState.retry-clicked(); }
                     }
                     if ShellState.status-actions: Button {
-                        text: "Geri al";
+                        text: @tr("Revert");
                         flat: true;
                         clicked => { ShellState.revert-clicked(); }
                     }
@@ -382,5 +385,14 @@ export component AppWindow inherits Window {
         close-policy: PopupClosePolicy.no-auto-close;
         forward-focus: se-dlg;
         se-dlg := ScreenEraseDialog { }
+    }
+    screen-tpl-popup := PopupWindow {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        close-policy: PopupClosePolicy.no-auto-close;
+        forward-focus: st-dlg;
+        st-dlg := ScreenTemplatesDialog { }
     }
 }

@@ -256,7 +256,11 @@ where
         }
         let resp = match serde_json::from_slice::<PipeRequest>(&line) {
             Ok(req) => handler(req),
-            Err(_) => PipeResponse::err("geçersiz istek"),
+            Err(_) => PipeResponse::err(crate::i18n::pick(
+                "invalid request",
+                "无效的请求",
+                "geçersiz istek",
+            )),
         };
         let mut out = serde_json::to_vec(&resp).unwrap_or_default();
         out.push(b'\n');
@@ -382,6 +386,163 @@ mod tests {
         let resp: PipeResponse = serde_json::from_str(reply.trim_end()).unwrap();
         assert!(!resp.ok);
 
+        srv.stop();
+    }
+
+    #[test]
+    fn slow_fragmented_reads_and_abrupt_client_disconnect_recover() {
+        struct Trickle<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+            fail_at: Option<usize>,
+        }
+        impl Read for Trickle<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.fail_at.is_some_and(|f| self.pos >= f) {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "disconnected"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = (self.data.len() - self.pos).min(self.step).min(out.len());
+                out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let mut payload = vec![b'x'; 24 * 1024];
+        payload.push(b'\n');
+        let mut buf = Vec::new();
+        let mut ok_reader = Trickle {
+            data: &payload,
+            pos: 0,
+            step: 37,
+            fail_at: None,
+        };
+        match read_line(&mut ok_reader, &mut buf) {
+            Line::Got(l) => assert_eq!(l.len(), 24 * 1024),
+            _ => panic!("parçalı okuma tam satır döndürmeli"),
+        }
+
+        let mut broken = Trickle {
+            data: b"{\"cmd\":\"status\"",
+            pos: 0,
+            step: 3,
+            fail_at: Some(9),
+        };
+        buf.clear();
+        assert!(matches!(read_line(&mut broken, &mut buf), Line::Eof));
+
+        // Gerçek boruda yarıda kopan istemciden sonra sonraki istemci sorunsuz hizmet alır.
+        let name = format!(r"\\.\pipe\ApexPanel-disc-{}", std::process::id());
+        let mut srv = spawn(&name, |_| PipeResponse::ok_empty()).unwrap();
+        {
+            let mut f = (0..50)
+                .find_map(|_| {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&name)
+                        .ok()
+                        .or_else(|| {
+                            std::thread::sleep(Duration::from_millis(10));
+                            None
+                        })
+                })
+                .unwrap();
+            f.write_all(b"{\"cmd\":\"sta").unwrap();
+            // Yeni satır göndermeden bağlantıyı kapat.
+        }
+        let reply = request(&name, r#"{"cmd":"status"}"#);
+        let resp: PipeResponse = serde_json::from_str(reply.trim_end()).unwrap();
+        assert!(resp.ok);
+        srv.stop();
+    }
+
+    #[test]
+    fn neon_slow_local_pipe_ipc_latency_and_large_config_roundtrip() {
+        use crate::config::{Config, GameBinding, Profile};
+        use std::io::BufRead;
+
+        let mut big = Config::default();
+        for i in 0..100 {
+            big.profiles.push(Profile {
+                name: format!("Profil-{i:03}"),
+                dpi_stages: vec![0, 800, 1200, 1600, 0, 0, 0, 0],
+                xy_dpi: Some(true),
+                dpi_stages_y: vec![0, 0, 1400, 0, 0, 0, 0, 0],
+                stage_colors: vec![[10, 20, 30]; 4],
+                stage_color_mask: Some(0b0000_0100),
+                active_stage: 2,
+                ..Profile::default()
+            });
+            big.games.push(GameBinding {
+                exe: format!("game_{i:03}.exe"),
+                profile: format!("Profil-{i:03}"),
+            });
+        }
+        let mut req_bytes = serde_json::to_vec(&PipeRequest::SetConfig {
+            config: Box::new(big.clone()),
+        })
+        .unwrap();
+        req_bytes.push(b'\n');
+        assert!(req_bytes.len() > 25_000 && req_bytes.len() < MAX_LINE);
+
+        let name = format!(r"\\.\pipe\ApexPanel-slow-ipc-{}", std::process::id());
+        let mut srv = spawn(&name, |req| match req {
+            PipeRequest::SetConfig { config } => PipeResponse::ok(serde_json::json!({
+                "config": config,
+                "warnings": [],
+                "config_revision": 9
+            })),
+            _ => PipeResponse::ok_empty(),
+        })
+        .unwrap();
+
+        let mut f = (0..50)
+            .find_map(|_| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&name)
+                    .ok()
+                    .or_else(|| {
+                        std::thread::sleep(Duration::from_millis(10));
+                        None
+                    })
+            })
+            .unwrap();
+
+        let mut samples_us = Vec::with_capacity(12);
+        for _ in 0..12 {
+            let t0 = std::time::Instant::now();
+            for (idx, chunk) in req_bytes.chunks(512).enumerate() {
+                f.write_all(chunk).unwrap();
+                if idx % 16 == 0 {
+                    // Simulate slow / scheduled local IPC writer bursts.
+                    std::thread::yield_now();
+                }
+            }
+            let mut line = String::new();
+            let mut reader = BufReader::new(&mut f);
+            reader.read_line(&mut line).unwrap();
+            samples_us.push(t0.elapsed().as_micros() as u64);
+            let resp: PipeResponse = serde_json::from_str(line.trim_end()).unwrap();
+            assert!(resp.ok);
+            assert_eq!(resp.data.unwrap()["config_revision"], 9);
+        }
+        samples_us.sort_unstable();
+        let median_us = samples_us[samples_us.len() / 2];
+        let p95_us = samples_us[(samples_us.len() * 95) / 100];
+        println!(
+            "MEASURED_SLOW_LOCAL_PIPE_IPC bytes={} samples={} median_us={} p95_us={}",
+            req_bytes.len(),
+            samples_us.len(),
+            median_us,
+            p95_us
+        );
         srv.stop();
     }
 }

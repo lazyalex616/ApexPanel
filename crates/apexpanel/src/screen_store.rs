@@ -118,33 +118,134 @@ fn load_log(path: &Path, day: u32) -> WriteLog {
 /// dosyanın yolu olduğu gibi kalır (çizim uyarır).
 pub fn import_images(dir: &Path, designs: &mut [Design]) -> Vec<String> {
     let mut warnings = Vec::new();
-    let mut import = |path: &mut String| {
+    let mut import = |path: &mut String, crisp: bool| {
         let src = Path::new(path.as_str());
-        if path.is_empty() || src.starts_with(dir) || !src.is_file() {
+        if path.is_empty() {
             return;
         }
-        match copy_image(dir, src) {
+        if src.starts_with(dir) {
+            if let Some(switched) = resolve_cached_variant(dir, src, crisp) {
+                *path = switched.to_string_lossy().into_owned();
+            }
+            return;
+        }
+        if !src.is_file() {
+            return;
+        }
+        match copy_image(dir, src, crisp) {
             Ok(Some(copy)) => *path = copy.to_string_lossy().into_owned(),
             Ok(None) => {}
-            Err(e) => warnings.push(format!("Resim kopyalanamadı '{path}': {e}")),
+            Err(e) => warnings.push(match crate::i18n::locale() {
+                crate::i18n::Locale::En => format!("Could not copy image '{path}': {e}"),
+                crate::i18n::Locale::ZhCn => format!("无法复制图片“{path}”：{e}"),
+                crate::i18n::Locale::Tr => format!("Resim kopyalanamadı '{path}': {e}"),
+            }),
         }
     };
     for d in designs {
+        let crisp = d.background.crisp;
         if let Some(p) = &mut d.background.image {
-            import(p);
+            import(p, crisp);
         }
         for w in &mut d.widgets {
             if w.kind == WidgetKind::Image {
-                import(&mut w.text);
+                import(&mut w.text, false);
             }
         }
     }
     warnings
 }
 
+fn cached_hash_stem(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix("img-")?;
+    let hex = rest
+        .strip_suffix("-crisp.png")
+        .or_else(|| rest.strip_suffix(".png"))?;
+    (hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
+fn find_preserved_source(dir: &Path, hex: &str) -> Option<PathBuf> {
+    for ext in ["png", "jpg", "jpeg"] {
+        let p = dir.join(format!("img-{hex}-src.{ext}"));
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn write_scaled_variant(
+    img: &image::RgbaImage,
+    dst: &Path,
+    crisp: bool,
+) -> io::Result<()> {
+    let (w, h) = (img.width(), img.height());
+    let edge = w.max(h);
+    let fit = |v: u32| (v * MAX_COPY_EDGE / edge).max(1);
+    let scaled = if crisp {
+        image::imageops::resize(img, fit(w), fit(h), image::imageops::FilterType::Nearest)
+    } else {
+        image::imageops::thumbnail(img, fit(w), fit(h))
+    };
+    scaled
+        .save_with_format(dst, image::ImageFormat::Png)
+        .map_err(io::Error::other)
+}
+
+/// Switches a cached `screen/img-<hash>[-crisp].png` path between smooth and crisp variants,
+/// regenerating from the preserved validated `img-<hash>-src.<ext>` when available.
+pub fn resolve_cached_variant(dir: &Path, current: &Path, crisp: bool) -> Option<PathBuf> {
+    let hex = cached_hash_stem(current)?;
+    let want = if crisp {
+        dir.join(format!("img-{hex}-crisp.png"))
+    } else {
+        dir.join(format!("img-{hex}.png"))
+    };
+    if want == current && want.is_file() {
+        return None;
+    }
+    if want.is_file() {
+        return Some(want);
+    }
+    let src = find_preserved_source(dir, hex)?;
+    let img = apex_screen::load_image(&src).ok()?;
+    let (w, h) = img.dimensions();
+    if w.max(h) <= MAX_COPY_EDGE {
+        return Some(src);
+    }
+    write_scaled_variant(&img, &want, crisp).ok()?;
+    Some(want)
+}
+
+/// Detects an older `img-<hash>.png` smooth thumbnail created before `-src` preservation existed,
+/// where turning `crisp` on cannot recover sharp pixels without re-picking the original file.
+pub fn is_irreversible_smooth_cache(path: &Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if name.ends_with("-crisp.png") {
+        return false;
+    }
+    let Some(hex) = cached_hash_stem(path) else {
+        return false;
+    };
+    if dir.join(format!("img-{hex}-crisp.png")).is_file()
+        || find_preserved_source(dir, hex).is_some()
+    {
+        return false;
+    }
+    apex_screen::image_dimensions(path)
+        .is_ok_and(|(w, h)| w.max(h) == MAX_COPY_EDGE)
+}
+
 /// Yalnızca png/jpg/gif uzantılı ve 20 MB'ı aşmayan dosya kopyalanır (`None`: atlandı).
-/// GIF dışındaki büyük resim `MAX_COPY_EDGE`'e küçültülüp PNG kaydedilir.
-fn copy_image(dir: &Path, src: &Path) -> io::Result<Option<PathBuf>> {
+/// GIF dışındaki büyük resim `MAX_COPY_EDGE`'e küçültülüp PNG kaydedilir (`crisp` açıksa en yakın komşu)
+/// ve doğrulanmış kaynak `img-<hash>-src.<ext>` olarak saklanır ki sonradan keskin/yumuşak geçişi yapılabilsin.
+fn copy_image(dir: &Path, src: &Path, crisp: bool) -> io::Result<Option<PathBuf>> {
     let ext = src
         .extension()
         .and_then(|e| e.to_str())
@@ -156,28 +257,37 @@ fn copy_image(dir: &Path, src: &Path) -> io::Result<Option<PathBuf>> {
         return Ok(None);
     }
     let data = std::fs::read(src)?;
-    let dst = dir.join(format!("img-{:016x}.{ext}", fnv(&data)));
-    if dst.is_file() {
-        return Ok(Some(dst));
-    }
+    let hash = fnv(&data);
+    let hex = format!("{hash:016x}");
+    let dst = dir.join(format!("img-{hex}.{ext}"));
     std::fs::create_dir_all(dir)?;
     if ext != "gif" {
-        let png = dst.with_extension("png");
-        if png.is_file() {
-            return Ok(Some(png));
-        }
+        let png = if crisp {
+            dir.join(format!("img-{hex}-crisp.png"))
+        } else {
+            dst.with_extension("png")
+        };
         // Çözülemeyen dosya aynen kopyalanır (çizim uyarır).
         if let Ok(img) = apex_screen::load_image(src) {
             let (w, h) = img.dimensions();
             let edge = w.max(h);
             if edge > MAX_COPY_EDGE {
-                let fit = |v: u32| (v * MAX_COPY_EDGE / edge).max(1);
-                image::imageops::thumbnail(&img, fit(w), fit(h))
-                    .save_with_format(&png, image::ImageFormat::Png)
-                    .map_err(io::Error::other)?;
+                let preserved = dir.join(format!("img-{hex}-src.{ext}"));
+                if !preserved.is_file() {
+                    std::fs::write(&preserved, &data)?;
+                }
+                if !png.is_file() {
+                    write_scaled_variant(&img, &png, crisp)?;
+                }
                 return Ok(Some(png));
             }
         }
+        if png.is_file() {
+            return Ok(Some(png));
+        }
+    }
+    if dst.is_file() {
+        return Ok(Some(dst));
     }
     std::fs::write(&dst, data)?;
     Ok(Some(dst))
@@ -293,8 +403,11 @@ impl ScreenCtl {
     fn begin(&mut self, slot: usize, hash: u64, auto: bool, now: Now) -> Result<(), String> {
         let mut log = self.log.clone();
         log.record(now.unix, now.day(), auto, slot);
-        self.save_log(&log)
-            .map_err(|e| format!("Yazma sayacı kaydedilemedi, gönderilmedi: {e}"))?;
+        self.save_log(&log).map_err(|e| match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Could not save write counter; upload cancelled: {e}"),
+            crate::i18n::Locale::ZhCn => format!("无法保存写入计数，已取消发送：{e}"),
+            crate::i18n::Locale::Tr => format!("Yazma sayacı kaydedilemedi, gönderilmedi: {e}"),
+        })?;
         self.log = log;
         // Yarım kalan yükleme "son gönderilen" görünmesin.
         let _ = std::fs::remove_file(self.dir.join(slot_file(slot)));
@@ -322,10 +435,18 @@ impl ScreenCtl {
         // Saat geri alınmışsa bekleme şimdiden sayılır (yoksa hiç bitmez).
         if self.log.last_unix > now.unix {
             self.log.last_unix = now.unix;
-            return Err("Sistem saati geri alınmış; 10 sn bekleyin".into());
+            return Err(crate::i18n::pick(
+                "System clock moved backward; wait 10 s",
+                "系统时间发生了回退，请等待 10 秒",
+                "Sistem saati geri alınmış; 10 sn bekleyin",
+            )
+            .into());
         }
-        manual_verdict(&self.log, now.unix)
-            .map_err(|s| format!("Yeni gönderim için {s} sn bekleyin"))?;
+        manual_verdict(&self.log, now.unix).map_err(|s| match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Wait {s} s before sending again"),
+            crate::i18n::Locale::ZhCn => format!("请等待 {s} 秒后再发送"),
+            crate::i18n::Locale::Tr => format!("Yeni gönderim için {s} sn bekleyin"),
+        })?;
         if let Some(n) = self.log.needs_confirm(now.day()).filter(|_| !wear_ok) {
             return Err(format!("onay_gerekli:{n}"));
         }
@@ -341,8 +462,11 @@ impl ScreenCtl {
         let mut log = self.log.clone();
         log.hashes = Default::default();
         log.last_unix = now.unix;
-        self.save_log(&log)
-            .map_err(|e| format!("Yazma sayacı kaydedilemedi, silinmedi: {e}"))?;
+        self.save_log(&log).map_err(|e| match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Could not save write counter; erase cancelled: {e}"),
+            crate::i18n::Locale::ZhCn => format!("无法保存写入计数，已取消清空：{e}"),
+            crate::i18n::Locale::Tr => format!("Yazma sayacı kaydedilemedi, silinmedi: {e}"),
+        })?;
         self.log = log;
         for slot in 0..=GIF_SLOT {
             let _ = std::fs::remove_file(self.dir.join(slot_file(slot)));
@@ -358,7 +482,12 @@ impl ScreenCtl {
 
     fn check_idle(&self) -> Result<(), String> {
         if self.busy {
-            return Err("Önceki yükleme sürüyor".into());
+            return Err(crate::i18n::pick(
+                "Previous upload is still in progress",
+                "上一次上传仍在进行中",
+                "Önceki yükleme sürüyor",
+            )
+            .into());
         }
         Ok(())
     }
@@ -376,11 +505,18 @@ impl ScreenCtl {
     ) -> Result<Outcome, String> {
         self.check_idle()?;
         if layer >= LAYERS {
-            return Err("Geçersiz ekran katmanı".into());
+            return Err(crate::i18n::pick(
+                "Invalid screen slot",
+                "无效的屏幕槽位",
+                "Geçersiz ekran katmanı",
+            )
+            .into());
         }
-        let design = cfg
-            .design(name)
-            .ok_or_else(|| format!("Tasarım bulunamadı: {name}"))?;
+        let design = cfg.design(name).ok_or_else(|| match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Design not found: {name}"),
+            crate::i18n::Locale::ZhCn => format!("未找到屏幕模板：{name}"),
+            crate::i18n::Locale::Tr => format!("Tasarım bulunamadı: {name}"),
+        })?;
         // Otomatik panonun kendisiyse aynı pil adımı: hemen ardından ikinci yazma olmasın.
         let auto = cfg.auto_design.as_deref() == Some(name) && cfg.auto_layer == layer;
         let out = render(design, &self.values(profile, now, auto))?;
@@ -434,20 +570,39 @@ impl ScreenCtl {
         now: Now,
     ) -> Result<Outcome, String> {
         self.check_idle()?;
-        let meta = std::fs::metadata(path).map_err(|e| format!("GIF okunamadı: {e}"))?;
+        let read_err = |e: io::Error| match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Could not read GIF: {e}"),
+            crate::i18n::Locale::ZhCn => format!("无法读取 GIF：{e}"),
+            crate::i18n::Locale::Tr => format!("GIF okunamadı: {e}"),
+        };
+        let meta = std::fs::metadata(path).map_err(read_err)?;
         if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES {
-            return Err("GIF dosyası en fazla 20 MB olabilir".into());
+            return Err(crate::i18n::pick(
+                "GIF file can be at most 20 MB",
+                "GIF 文件大小不能超过 20 MB",
+                "GIF dosyası en fazla 20 MB olabilir",
+            )
+            .into());
         }
-        let data = std::fs::read(path).map_err(|e| format!("GIF okunamadı: {e}"))?;
+        let data = std::fs::read(path).map_err(read_err)?;
         // Geçerli bir GIF 2'den az veya 194'ten çok kare içeriyorsa işi kabul etme
         // (tek karelik GIF sabit resim akışına yönlendirilir). Doğrulama sayacı artırmadan,
         // resmi silmeden ve bekleme işini başlatmadan önce yapılır.
         let frames = apex_screen::count_gif_frames(&data)?;
         if frames < 2 {
-            return Err("GIF en az 2 kare olmalı".into());
+            return Err(crate::i18n::pick(
+                "GIF must have at least 2 frames",
+                "GIF 至少需要包含 2 帧",
+                "GIF en az 2 kare olmalı",
+            )
+            .into());
         }
         if frames > 194 {
-            return Err(format!("GIF en fazla 194 kare içerebilir: '{path}'"));
+            return Err(match crate::i18n::locale() {
+                crate::i18n::Locale::En => format!("GIF can have at most 194 frames: '{path}'"),
+                crate::i18n::Locale::ZhCn => format!("GIF 最多支持 194 帧：'{path}'"),
+                crate::i18n::Locale::Tr => format!("GIF en fazla 194 kare içerebilir: '{path}'"),
+            });
         }
         // Hub istemciden gelen değerleri kırpar (zoom 100..=800, makul kaydırma).
         let zoom = clamp_zoom(zoom);
@@ -546,14 +701,22 @@ impl ScreenCtl {
         }
         log.hashes[slot] = hash;
         if let Err(e) = self.save_log(&log) {
-            self.error = Some(format!("Yazma sayacı kaydedilemedi: {e}"));
+            self.error = Some(match crate::i18n::locale() {
+                crate::i18n::Locale::En => format!("Could not save write counter: {e}"),
+                crate::i18n::Locale::ZhCn => format!("无法保存写入计数：{e}"),
+                crate::i18n::Locale::Tr => format!("Yazma sayacı kaydedilemedi: {e}"),
+            });
         }
         self.log = log;
         let Some(rgb) = preview else { return };
         let path = self.dir.join(slot_file(slot));
         let color = image::ExtendedColorType::Rgb8;
         if let Err(e) = image::save_buffer(path, &rgb, 128, 128, color) {
-            self.error = Some(format!("Gönderilen görüntü saklanamadı: {e}"));
+            self.error = Some(match crate::i18n::locale() {
+                crate::i18n::Locale::En => format!("Could not save uploaded preview: {e}"),
+                crate::i18n::Locale::ZhCn => format!("无法保存已上传的预览图：{e}"),
+                crate::i18n::Locale::Tr => format!("Gönderilen görüntü saklanamadı: {e}"),
+            });
         }
     }
 
@@ -1094,10 +1257,22 @@ mod tests {
     fn large_images_are_shrunk_to_png() {
         let t = Tmp::new("shrink");
         let src = t.0.join("buyuk.png");
-        image::RgbaImage::new(2048, 512).save(&src).unwrap();
-        let copy = copy_image(&t.0.join("screen"), &src).unwrap().unwrap();
+        let mut qr = image::RgbaImage::new(1500, 500);
+        for (x, y, px) in qr.enumerate_pixels_mut() {
+            let c = if ((x / 25) + (y / 25)) % 2 == 0 { 0 } else { 255 };
+            *px = image::Rgba([c, c, c, 255]);
+        }
+        qr.save(&src).unwrap();
+        let copy = copy_image(&t.0.join("screen"), &src, false).unwrap().unwrap();
         let img = apex_screen::load_image(&copy).unwrap();
-        assert_eq!(img.dimensions(), (1024, 256));
+        assert_eq!(img.dimensions(), (1024, 341));
+        let crisp_copy = copy_image(&t.0.join("screen"), &src, true).unwrap().unwrap();
+        assert_ne!(copy, crisp_copy);
+        let crisp_img = apex_screen::load_image(&crisp_copy).unwrap();
+        assert_eq!(crisp_img.dimensions(), (1024, 341));
+        assert!(crisp_img
+            .pixels()
+            .all(|p| p.0 == [0, 0, 0, 255] || p.0 == [255, 255, 255, 255]));
     }
 
     #[test]
@@ -1114,5 +1289,53 @@ mod tests {
         assert!(copy.starts_with(&store));
         assert_eq!(std::fs::read(copy).unwrap(), b"veri");
         assert_eq!(designs[0].background.image.as_deref(), Some("yok.png"));
+    }
+
+    #[test]
+    fn neon_fork_p1_6_smooth_save_reopen_then_crisp_recovers_sharp_qr() {
+        let t = Tmp::new("smooth-reopen-crisp");
+        let src = t.0.join("buyuk_qr.png");
+        let mut qr = image::RgbaImage::new(1500, 500);
+        for (x, y, px) in qr.enumerate_pixels_mut() {
+            let c = if ((x / 25) + (y / 25)) % 2 == 0 { 0 } else { 255 };
+            *px = image::Rgba([c, c, c, 255]);
+        }
+        qr.save(&src).unwrap();
+
+        let store = t.0.join("screen");
+        let mut designs = vec![Design {
+            name: "QR".into(),
+            background: apex_screen::Background {
+                image: Some(src.to_string_lossy().into_owned()),
+                crisp: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        assert!(import_images(&store, &mut designs).is_empty());
+        // Original external file is gone; user reopens saved config and enables crisp QR.
+        std::fs::remove_file(&src).unwrap();
+        designs[0].background.crisp = true;
+        assert!(import_images(&store, &mut designs).is_empty());
+
+        let reopened_path = PathBuf::from(designs[0].background.image.as_deref().unwrap());
+        let crisp_img = apex_screen::load_image(&reopened_path).unwrap();
+        assert!(
+            crisp_img
+                .pixels()
+                .all(|p| p.0 == [0, 0, 0, 255] || p.0 == [255, 255, 255, 255]),
+            "smooth save -> reopen -> crisp must recover sharp binary QR pixels instead of keeping preblurred thumbnail"
+        );
+        assert!(
+            !is_irreversible_smooth_cache(&reopened_path),
+            "cache with preserved -src must not flag irreversible"
+        );
+
+        // Legacy irreversible smooth cache (1024-px thumbnail with no -src or -crisp sibling) is detected for re-pick hint.
+        let legacy_dir = t.0.join("legacy_screen");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_thumb = legacy_dir.join("img-0123456789abcdef.png");
+        image::RgbaImage::new(1024, 341).save(&legacy_thumb).unwrap();
+        assert!(is_irreversible_smooth_cache(&legacy_thumb));
     }
 }

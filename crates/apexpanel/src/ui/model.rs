@@ -3,15 +3,18 @@
 
 use crate::config::{Config, GameBinding, OsdPosition, Profile, ScreenCfg, MAX_STAGES};
 use crate::logic::screen_policy::MIN_AUTO_MINUTES;
+pub(super) use apex_proto::{enabled_stage_count, round_dpi, DPI_MAX, DPI_MIN};
 use apex_screen::{Design, Widget, WidgetKind};
 
-pub(super) const DPI_MIN: u32 = 50;
-pub(super) const DPI_MAX: u32 = 42000;
 const NEW_STAGE_STEP: u32 = 400;
 /// Pil eşiği sayısı üst sınırı.
 pub const MAX_THRESHOLDS: usize = 4;
 pub(super) const OSD_DURATION_RANGE: (u32, u32) = (500, 5000);
 pub(super) const WIDGET_SIZE_RANGE: (i32, i32) = (8, 96);
+pub(super) const SENSITIVITY_RANGE: (i32, i32) = (
+    crate::config::SENSITIVITY_MIN as i32,
+    crate::config::SENSITIVITY_MAX as i32,
+);
 
 /// Pencerenin düzenlediği durum. Sayfalar `cfg` üzerinde değişiklik yapar ve `dirty` işaretler;
 /// Kayıt cevabı `apply_auto_saved` ya da `apply_saved` ile işlenir, "Geri al" `revert` çağırır.
@@ -20,6 +23,8 @@ pub struct EditState {
     pub cfg: Config,
     /// Düzenlenen profilin adı (`cfg.profiles` içinde yoksa hiçbir profil seçili sayılmaz).
     pub selected: String,
+    /// "Ekran" sayfasında düzenlenen tasarım şablonunun adı.
+    pub selected_design: String,
     pub dirty: bool,
     /// Son alınan (kaydedilmiş) config; "Geri al" buna döner.
     pub saved: Config,
@@ -30,12 +35,26 @@ pub struct EditState {
 impl EditState {
     pub fn new(cfg: Config) -> Self {
         let selected = default_selection(&cfg);
+        let selected_design = default_design_selection(&cfg);
         EditState {
             saved: cfg.clone(),
             cfg,
             selected,
+            selected_design,
             dirty: false,
             screen_widget: None,
+        }
+    }
+
+    /// Kayıt uçuşundayken arka planın içe aktardığı ilk profili yerel boş duruma kopyalar.
+    fn adopt_concurrent_profiles(&mut self, returned: &Config) {
+        if self.cfg.profiles.is_empty() && !returned.profiles.is_empty() {
+            self.cfg.profiles = returned.profiles.clone();
+            self.cfg.default_profile = returned.default_profile.clone();
+            if self.cfg.pinned_profile.is_none() {
+                self.cfg.pinned_profile = returned.pinned_profile.clone();
+            }
+            self.selected = default_selection(&self.cfg);
         }
     }
 
@@ -45,8 +64,9 @@ impl EditState {
         if self.cfg == *sent {
             self.reload(returned);
         } else {
+            self.adopt_concurrent_profiles(&returned);
             self.saved = returned;
-            self.dirty = true;
+            self.dirty = self.cfg != self.saved;
         }
     }
 
@@ -70,6 +90,7 @@ impl EditState {
         if unchanged {
             self.reload(returned);
         } else {
+            self.adopt_concurrent_profiles(&returned);
             self.cfg.backup_path = returned.backup_path.clone();
             self.cfg.screen = returned.screen.clone();
             self.saved = returned;
@@ -112,6 +133,9 @@ impl EditState {
     fn reload(&mut self, cfg: Config) {
         if cfg.profile(&self.selected).is_none() {
             self.selected = default_selection(&cfg);
+        }
+        if cfg.screen.design(&self.selected_design).is_none() {
+            self.selected_design = default_design_selection(&cfg);
         }
         self.saved = cfg.clone();
         self.cfg = cfg;
@@ -163,6 +187,25 @@ impl EditState {
 
     pub fn profile_names(&self) -> Vec<String> {
         self.cfg.profiles.iter().map(|p| p.name.clone()).collect()
+    }
+
+    /// Hiç profil yokken fareden elle okunan ilk profili YEREL olarak ekler ve seçer;
+    /// `default_profile` boş bırakılır ki arka plan otomatik `ApplyProfile` ile farenin o anki
+    /// donanım yuvasını (ör. yuva 1..7) ezmesin ya da yuva 0'a çekmesin.
+    pub fn import_first_profile(&mut self, mut p: Profile) -> String {
+        let name = if self.cfg.default_profile.trim().is_empty()
+            || crate::i18n::is_builtin_default_name(&self.cfg.default_profile)
+        {
+            crate::i18n::default_profile_name().to_string()
+        } else {
+            self.cfg.default_profile.trim().to_string()
+        };
+        self.cfg.default_profile.clear();
+        p.name = name.clone();
+        self.cfg.profiles.push(p);
+        self.selected = name.clone();
+        self.dirty = true;
+        name
     }
 
     /// Yeni profil açar (`from` verilirse kopyası), seçer ve `dirty` işaretler.
@@ -259,18 +302,34 @@ impl EditState {
         }
     }
 
-    /// Windows açılışında başlatmayı açar/kapatır; değişiklik varsa `dirty` işaretler.
+    /// Windows açılışında başlatmayı açar/kapatır (`autostart_silent` korunur); değişiklik varsa `dirty` işaretler.
     pub fn set_autostart(&mut self, autostart: bool) {
         if self.cfg.autostart != autostart {
             self.cfg.autostart = autostart;
             self.dirty = true;
         }
     }
+
+    /// Sessiz başlatmayı açar/kapatır; değişiklik varsa `dirty` işaretler.
+    pub fn set_autostart_silent(&mut self, silent: bool) {
+        if self.cfg.autostart_silent != silent {
+            self.cfg.autostart_silent = silent;
+            self.dirty = true;
+        }
+    }
+
+    /// Arayüz dilini değiştirir; değişiklik varsa `dirty` işaretler.
+    pub fn set_language(&mut self, language: crate::i18n::LanguagePref) {
+        if self.cfg.language != language {
+            self.cfg.language = language;
+            self.dirty = true;
+        }
+    }
 }
 
-/// "Resim" ya da "Resim N".
+/// Built-in image template name ("Resim" / "Image" / "图片") or numbered "Resim N".
 fn is_picture_name(name: &str) -> bool {
-    name == "Resim"
+    crate::i18n::is_builtin_design_name(name)
         || name
             .strip_prefix("Resim ")
             .is_some_and(|n| n.parse::<u32>().is_ok())
@@ -289,12 +348,46 @@ pub enum Drag {
     Resize { size: u8, bar: bool },
 }
 
+fn default_design_selection(cfg: &Config) -> String {
+    if let Some(auto) = cfg
+        .screen
+        .auto_design
+        .as_deref()
+        .filter(|n| cfg.screen.design(n).is_some())
+    {
+        return auto.to_string();
+    }
+    if let Some(d) = cfg.screen.designs.iter().find(|d| is_picture_name(&d.name)) {
+        return d.name.clone();
+    }
+    cfg.screen
+        .designs
+        .first()
+        .map(|d| d.name.clone())
+        .unwrap_or_default()
+}
+
 /// "Ekran" sayfasının düzenlemeleri.
 impl EditState {
-    /// Ekran sayfasının tasarımı: "Resim" (config'teki öteki tasarımlar gösterilmez, silinmez).
+    /// Ekran sayfasının etkin tasarımı: seçili şablon varsa o, yoksa "Resim" ya da ilk tasarım.
     pub fn picture_index(&self) -> Option<usize> {
-        let mut designs = self.cfg.screen.designs.iter();
-        designs.position(|d| is_picture_name(&d.name))
+        if !self.selected_design.is_empty() {
+            if let Some(i) = self
+                .cfg
+                .screen
+                .designs
+                .iter()
+                .position(|d| d.name == self.selected_design)
+            {
+                return Some(i);
+            }
+        }
+        self.cfg
+            .screen
+            .designs
+            .iter()
+            .position(|d| is_picture_name(&d.name))
+            .or_else(|| (!self.cfg.screen.designs.is_empty()).then_some(0))
     }
 
     pub fn design(&self) -> Option<&Design> {
@@ -304,15 +397,95 @@ impl EditState {
     /// Resim tasarımının dizini; yoksa düz arka planla oluşturulur.
     pub fn picture_design(&mut self) -> usize {
         if let Some(i) = self.picture_index() {
+            self.selected_design = self.cfg.screen.designs[i].name.clone();
             return i;
         }
+        let name = crate::i18n::default_design_name().to_string();
         self.cfg.screen.designs.push(Design {
-            name: "Resim".into(),
+            name: name.clone(),
             widgets: Vec::new(),
             ..Design::default()
         });
+        self.selected_design = name;
         self.dirty = true;
         self.cfg.screen.designs.len() - 1
+    }
+
+    #[cfg(test)]
+    pub fn design_names(&self) -> Vec<String> {
+        self.cfg.screen.designs.iter().map(|d| d.name.clone()).collect()
+    }
+
+    /// Kayıtlı bir ekran şablonuna geçer (`dirty` yapmaz).
+    pub fn select_design(&mut self, idx: usize) -> bool {
+        let Some(d) = self.cfg.screen.designs.get(idx) else {
+            return false;
+        };
+        if self.selected_design == d.name {
+            return false;
+        }
+        self.selected_design = d.name.clone();
+        self.screen_widget = None;
+        true
+    }
+
+    /// Mevcut ekran tasarımını yeni bir adla şablon olarak kaydeder ve seçer.
+    pub fn save_design_as(&mut self, raw_name: &str) -> Result<String, String> {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return Err(crate::i18n::pick(
+                "Template name cannot be empty",
+                "模板名称不能为空",
+                "Şablon adı boş olamaz",
+            )
+            .into());
+        }
+        if name.chars().count() > PROFILE_NAME_MAX {
+            return Err(match crate::i18n::locale() {
+                crate::i18n::Locale::En => {
+                    format!("Template name can be at most {PROFILE_NAME_MAX} characters")
+                }
+                crate::i18n::Locale::ZhCn => {
+                    format!("模板名称不能超过 {PROFILE_NAME_MAX} 个字符")
+                }
+                crate::i18n::Locale::Tr => {
+                    format!("Şablon adı en fazla {PROFILE_NAME_MAX} karakter olabilir")
+                }
+            });
+        }
+        let mut copy = self.design().cloned().unwrap_or_default();
+        copy.name = name.to_string();
+        if let Some(existing) = self.cfg.screen.designs.iter_mut().find(|d| d.name == name) {
+            *existing = copy;
+        } else {
+            self.cfg.screen.designs.push(copy);
+        }
+        self.selected_design = name.to_string();
+        self.screen_widget = None;
+        self.dirty = true;
+        Ok(name.to_string())
+    }
+
+    /// `idx` dizinindeki ekran şablonunu siler; otomatik güncelleme ona bağlıysa kapatılır.
+    pub fn delete_design_at(&mut self, idx: usize) -> Result<(), String> {
+        if idx >= self.cfg.screen.designs.len() {
+            return Err(crate::i18n::pick(
+                "Template not found",
+                "未找到该模板",
+                "Şablon bulunamadı",
+            )
+            .into());
+        }
+        let removed = self.cfg.screen.designs.remove(idx);
+        if self.cfg.screen.auto_design.as_deref() == Some(removed.name.as_str()) {
+            self.cfg.screen.auto_design = None;
+        }
+        self.screen_widget = None;
+        if self.selected_design == removed.name {
+            self.selected_design = default_design_selection(&self.cfg);
+        }
+        self.dirty = true;
+        Ok(())
     }
 
     /// Kendiliğinden güncellemeyi `slot` yuvasındaki resim tasarımına bağlar ya da kapatır.
@@ -541,6 +714,7 @@ impl EditState {
         if current {
             self.cfg.screen = returned.screen.clone();
         }
+        self.adopt_concurrent_profiles(&returned);
         self.cfg.backup_path = returned.backup_path.clone();
         self.saved = returned;
         self.dirty = self.cfg != self.saved;
@@ -551,34 +725,112 @@ pub const SWITCH_DELAY_RANGE: (u32, u32) = (300, 10000);
 const PROFILE_NAME_MAX: usize = 32;
 
 fn valid_name(cfg: &Config, name: &str, except: Option<&str>) -> Result<String, String> {
+    use crate::i18n::{locale, pick, Locale};
     let name = name.trim();
     if name.is_empty() {
-        return Err("Profil adı boş olamaz".into());
+        return Err(pick(
+            "Profile name cannot be empty",
+            "配置名称不能为空",
+            "Profil adı boş olamaz",
+        )
+        .into());
     }
     if name.chars().count() > PROFILE_NAME_MAX {
-        return Err(format!(
-            "Profil adı en fazla {PROFILE_NAME_MAX} karakter olabilir"
-        ));
+        return Err(match locale() {
+            Locale::En => format!("Profile name can be at most {PROFILE_NAME_MAX} characters"),
+            Locale::ZhCn => format!("配置名称不能超过 {PROFILE_NAME_MAX} 个字符"),
+            Locale::Tr => format!("Profil adı en fazla {PROFILE_NAME_MAX} karakter olabilir"),
+        });
     }
     if cfg
         .profiles
         .iter()
         .any(|p| p.name == name && except != Some(p.name.as_str()))
     {
-        return Err(format!("\"{name}\" adlı bir profil zaten var"));
+        return Err(match locale() {
+            Locale::En => format!("A profile named \"{name}\" already exists"),
+            Locale::ZhCn => format!("已存在名为“{name}”的配置"),
+            Locale::Tr => format!("\"{name}\" adlı bir profil zaten var"),
+        });
     }
     Ok(name.to_string())
 }
 
+fn unique_profile_name(cfg: &Config, raw: &str) -> String {
+    let trimmed = raw.trim();
+    let base: String = if trimmed.is_empty() {
+        crate::i18n::pick("Imported", "导入配置", "İçe aktarılan").into()
+    } else {
+        trimmed.chars().take(PROFILE_NAME_MAX).collect()
+    };
+    if cfg.profile(&base).is_none() {
+        return base;
+    }
+    for n in 2..=9999 {
+        let suffix = format!(" ({n})");
+        let keep = PROFILE_NAME_MAX.saturating_sub(suffix.chars().count());
+        let stem: String = base.chars().take(keep).collect();
+        let candidate = format!("{stem}{suffix}");
+        if cfg.profile(&candidate).is_none() {
+            return candidate;
+        }
+    }
+    base
+}
+
+impl EditState {
+    /// Doğrulanmış profilleri yerel config'e ekler; varsayılan ya da sabit profili değiştirmez
+    /// (boş config'te de `default_profile` boş bırakılır ki donanıma kendiliğinden yazılmasın).
+    pub fn import_profiles(&mut self, incoming: Vec<Profile>) -> Result<Vec<String>, String> {
+        if incoming.is_empty() {
+            return Err(crate::i18n::pick(
+                "No profiles to import",
+                "没有可导入的配置",
+                "İçe aktarılacak profil yok",
+            )
+            .into());
+        }
+        let mut next = self.cfg.clone();
+        if next.profiles.is_empty() {
+            next.default_profile.clear();
+        }
+        let mut added = Vec::with_capacity(incoming.len());
+        for mut p in incoming {
+            let name = unique_profile_name(&next, &p.name);
+            p.name = name.clone();
+            next.profiles.push(p);
+            added.push(name);
+        }
+        let fits = serde_json::to_vec(&crate::ipc::PipeResponse::from_data(Ok(&next)))
+            .is_ok_and(|b| b.len() + 128 <= crate::pipe::MAX_LINE);
+        if !fits {
+            return Err(crate::i18n::pick(
+                "Imported profiles exceed the 64 KiB local IPC limit",
+                "导入后的配置总大小超过 64 KiB 本地通信上限",
+                "İçe aktarılan profiller 64 KiB yerel iletişim sınırını aşıyor",
+            )
+            .into());
+        }
+        self.cfg = next;
+        self.selected = added[0].clone();
+        self.dirty = true;
+        Ok(added)
+    }
+}
+
 /// Yeni profil: `from` verilirse onun kopyası, yoksa varsayılan değerler (tuş ataması yok,
-/// uyku süresi farenin değerinde kalır).
+/// uyku süresi farenin değerinde kalır). Hiç profil yokken oluşturulan ilk profil de yerel
+/// kalır (`default_profile` boşaltılır); kullanıcı açıkça varsayılan yapana ya da uygulayana dek
+/// donanımın mevcut yuvası/ayarları kendiliğinden ezilmez.
 pub fn create_profile(cfg: &mut Config, name: &str, from: Option<&str>) -> Result<(), String> {
     let name = valid_name(cfg, name, None)?;
+    let first = cfg.profiles.is_empty();
     let mut p = match from {
-        Some(f) => cfg
-            .profile(f)
-            .cloned()
-            .ok_or_else(|| format!("Kopyalanacak profil bulunamadı: {f}"))?,
+        Some(f) => cfg.profile(f).cloned().ok_or_else(|| match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Source profile to copy not found: {f}"),
+            crate::i18n::Locale::ZhCn => format!("未找到要复制的源配置：{f}"),
+            crate::i18n::Locale::Tr => format!("Kopyalanacak profil bulunamadı: {f}"),
+        })?,
         None => Profile {
             keys: Vec::new(),
             sleep_s: None,
@@ -587,6 +839,9 @@ pub fn create_profile(cfg: &mut Config, name: &str, from: Option<&str>) -> Resul
     };
     p.name = name;
     cfg.profiles.push(p);
+    if first {
+        cfg.default_profile.clear();
+    }
     Ok(())
 }
 
@@ -594,7 +849,11 @@ pub fn create_profile(cfg: &mut Config, name: &str, from: Option<&str>) -> Resul
 /// güncellenir.
 pub fn rename_profile(cfg: &mut Config, old: &str, new: &str) -> Result<(), String> {
     if cfg.profile(old).is_none() {
-        return Err(format!("Profil bulunamadı: {old}"));
+        return Err(match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Profile not found: {old}"),
+            crate::i18n::Locale::ZhCn => format!("未找到配置：{old}"),
+            crate::i18n::Locale::Tr => format!("Profil bulunamadı: {old}"),
+        });
     }
     let new = valid_name(cfg, new, Some(old))?;
     if new == old {
@@ -619,10 +878,19 @@ pub fn rename_profile(cfg: &mut Config, old: &str, new: &str) -> Result<(), Stri
 /// sabitleme kalkar.
 pub fn delete_profile(cfg: &mut Config, name: &str) -> Result<usize, String> {
     if cfg.profile(name).is_none() {
-        return Err(format!("Profil bulunamadı: {name}"));
+        return Err(match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Profile not found: {name}"),
+            crate::i18n::Locale::ZhCn => format!("未找到配置：{name}"),
+            crate::i18n::Locale::Tr => format!("Profil bulunamadı: {name}"),
+        });
     }
     if cfg.default_profile == name {
-        return Err("Varsayılan profil silinemez; önce başka bir profili varsayılan yapın".into());
+        return Err(crate::i18n::pick(
+            "Default profile cannot be deleted; set another profile as default first",
+            "无法删除默认配置，请先将其他配置设为默认",
+            "Varsayılan profil silinemez; önce başka bir profili varsayılan yapın",
+        )
+        .into());
     }
     cfg.profiles.retain(|p| p.name != name);
     let before = cfg.games.len();
@@ -642,13 +910,27 @@ fn file_name(path: &str) -> &str {
 pub fn bind_game(cfg: &mut Config, exe_path: &str, profile: &str) -> Result<(), String> {
     let exe = file_name(exe_path).trim();
     if exe.is_empty() {
-        return Err("Program adı boş olamaz".into());
+        return Err(crate::i18n::pick(
+            "Program name cannot be empty",
+            "程序名称不能为空",
+            "Program adı boş olamaz",
+        )
+        .into());
     }
     if !exe.to_ascii_lowercase().ends_with(".exe") || exe.len() <= 4 {
-        return Err("Program adı \".exe\" ile bitmeli (ör. cs2.exe)".into());
+        return Err(crate::i18n::pick(
+            "Program name must end with \".exe\" (e.g. cs2.exe)",
+            "程序名称必须以“.exe”结尾（例如 cs2.exe）",
+            "Program adı \".exe\" ile bitmeli (ör. cs2.exe)",
+        )
+        .into());
     }
     if cfg.profile(profile).is_none() {
-        return Err(format!("Profil bulunamadı: {profile}"));
+        return Err(match crate::i18n::locale() {
+            crate::i18n::Locale::En => format!("Profile not found: {profile}"),
+            crate::i18n::Locale::ZhCn => format!("未找到配置：{profile}"),
+            crate::i18n::Locale::Tr => format!("Profil bulunamadı: {profile}"),
+        });
     }
     match cfg
         .games
@@ -677,14 +959,27 @@ pub fn unbind_game(cfg: &mut Config, exe: &str) {
 /// Pil eşiği ekler: 1–100 aralığında, yinelenemez, en çok `MAX_THRESHOLDS` tane; liste büyükten
 /// küçüğe sıralı kalır.
 pub fn add_threshold(cfg: &mut Config, pct: u8) -> Result<(), String> {
+    use crate::i18n::{locale, Locale};
     if !(1..=100).contains(&pct) {
-        return Err(format!("Eşik %{pct} 1–100 aralığında olmalı"));
+        return Err(match locale() {
+            Locale::En => format!("Threshold {pct}% must be between 1 and 100"),
+            Locale::ZhCn => format!("电量阈值 {pct}% 必须在 1–100 之间"),
+            Locale::Tr => format!("Eşik %{pct} 1–100 aralığında olmalı"),
+        });
     }
     if cfg.battery.thresholds.contains(&pct) {
-        return Err(format!("%{pct} eşiği zaten var"));
+        return Err(match locale() {
+            Locale::En => format!("Threshold {pct}% already exists"),
+            Locale::ZhCn => format!("电量阈值 {pct}% 已存在"),
+            Locale::Tr => format!("%{pct} eşiği zaten var"),
+        });
     }
     if cfg.battery.thresholds.len() >= MAX_THRESHOLDS {
-        return Err(format!("En fazla {MAX_THRESHOLDS} pil eşiği olabilir"));
+        return Err(match locale() {
+            Locale::En => format!("At most {MAX_THRESHOLDS} battery thresholds are allowed"),
+            Locale::ZhCn => format!("最多可设置 {MAX_THRESHOLDS} 个低电量阈值"),
+            Locale::Tr => format!("En fazla {MAX_THRESHOLDS} pil eşiği olabilir"),
+        });
     }
     cfg.battery.thresholds.push(pct);
     cfg.battery.thresholds.sort_unstable_by(|a, b| b.cmp(a));
@@ -704,20 +999,18 @@ pub fn set_osd_duration(cfg: &mut Config, ms: u32) {
 /// Yedek etiketi: `backup-YYYYMMDD-HHMMSS.json` adlı dosyada "14 Ara 2026, 21:07" gibi tarih,
 /// diğer adlarda (veya geçersiz ayda) yalnızca dosya adı; yedek yoksa "Henüz yedek alınmadı".
 pub fn backup_label(path: Option<&str>) -> String {
-    const MONTHS: [&str; 12] = [
-        "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
-    ];
     let Some(path) = path.map(str::trim).filter(|p| !p.is_empty()) else {
-        return "Henüz yedek alınmadı".into();
+        return crate::i18n::pick("No backup yet", "尚未创建备份", "Henüz yedek alınmadı").into();
     };
     let name = file_name(path);
     match backup_stamp(name).and_then(|(year, month, day, hour, minute)| {
-        let month_name = month
-            .checked_sub(1)
-            .and_then(|i| MONTHS.get(i as usize).copied())?;
-        Some(format!(
-            "{day:02} {month_name} {year:04}, {hour:02}:{minute:02}"
-        ))
+        crate::i18n::format_backup_timestamp(
+            year as u16,
+            month as u8,
+            day as u8,
+            hour as u8,
+            minute as u8,
+        )
     }) {
         Some(formatted) => formatted,
         None => name.to_string(),
@@ -753,26 +1046,175 @@ fn default_selection(cfg: &Config) -> String {
     }
 }
 
-/// Sona yeni kademe ekler: son kademe + 400, 42000'e kırpılır (en fazla 8 kademe).
+/// Yeni ya da kapalı (`0`) bir fiziksel yuva için makul başlangıç DPI değeri.
+fn next_stage_dpi(stages: &[u32]) -> u32 {
+    let last = stages.iter().rev().copied().find(|&v| v != 0).unwrap_or(400);
+    round_dpi(last.saturating_add(NEW_STAGE_STEP))
+}
+
+/// Etkin kademe kapalıysa en yakın açık fiziksel yuvaya çeker.
+fn rehome_active_stage(stages: &[u32], preferred_from: usize) -> u8 {
+    stages
+        .iter()
+        .enumerate()
+        .skip(preferred_from)
+        .find(|(_, &v)| v != 0)
+        .or_else(|| {
+            stages[..preferred_from.min(stages.len())]
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, &v)| v != 0)
+        })
+        .map(|(idx, _)| idx as u8)
+        .unwrap_or(0)
+}
+
+/// Yeni kademe ekler: seyrek 8 yuvalı tabloda ilk uygun `0` boşluğunu açar; bitişik kısa listede
+/// sona ekler (en fazla 8 etkin kademe).
 pub fn add_stage(p: &mut Profile) -> Result<(), String> {
-    if p.dpi_stages.len() >= MAX_STAGES {
-        return Err(format!("En fazla {MAX_STAGES} DPI kademesi olabilir"));
+    let max_err = || match crate::i18n::locale() {
+        crate::i18n::Locale::En => format!("At most {MAX_STAGES} DPI stages are allowed"),
+        crate::i18n::Locale::ZhCn => format!("最多只能启用 {MAX_STAGES} 个 DPI 档位"),
+        crate::i18n::Locale::Tr => format!("En fazla {MAX_STAGES} DPI kademesi olabilir"),
+    };
+    if enabled_stage_count(&p.dpi_stages) >= MAX_STAGES {
+        return Err(max_err());
     }
-    let last = p.dpi_stages.last().copied().unwrap_or(800);
-    p.dpi_stages.push(round_dpi(last + NEW_STAGE_STEP));
+    let last_enabled_val = p.dpi_stages.iter().rev().copied().find(|&v| v != 0).unwrap_or(800);
+    let next_val = round_dpi(last_enabled_val + NEW_STAGE_STEP);
+    if p.dpi_stages.len() < MAX_STAGES {
+        let idx = p.dpi_stages.len();
+        p.dpi_stages.push(next_val);
+        if !p.dpi_stages_y.is_empty() {
+            p.dpi_stages_y.resize(idx, 0);
+            p.dpi_stages_y.push(0);
+        }
+        if !p.stage_colors.is_empty() {
+            while p.stage_colors.len() < idx {
+                let ci = p.stage_colors.len();
+                p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[ci]);
+            }
+            p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[idx]);
+        }
+        return Ok(());
+    }
+    let after_last = p
+        .dpi_stages
+        .iter()
+        .rposition(|&v| v != 0)
+        .and_then(|last_idx| {
+            p.dpi_stages
+                .iter()
+                .enumerate()
+                .skip(last_idx + 1)
+                .find(|(_, &v)| v == 0)
+                .map(|(i, _)| i)
+        });
+    let slot = after_last
+        .or_else(|| p.dpi_stages.iter().position(|&v| v == 0))
+        .ok_or_else(max_err)?;
+    p.dpi_stages[slot] = next_val;
+    if let Some(y) = p.dpi_stages_y.get_mut(slot) {
+        *y = 0;
+    }
     Ok(())
 }
 
-/// `i`. kademeyi siler (en az 1 kademe kalır); etkin kademe geçerli kalır: silinen etkinden
-/// önceyse bir azalır, sondaysa son kademeye çekilir.
-pub fn remove_stage(p: &mut Profile, i: usize) -> Result<(), String> {
-    if i >= p.dpi_stages.len() {
-        return Err("Böyle bir kademe yok".into());
+/// Kapalı (`0`) bir fiziksel yuvayı yeniden etkinleştirir.
+pub fn enable_stage(p: &mut Profile, i: usize) {
+    if i >= MAX_STAGES {
+        return;
     }
-    if p.dpi_stages.len() <= 1 {
-        return Err("En az bir DPI kademesi kalmalı".into());
+    let fill = next_stage_dpi(&p.dpi_stages);
+    if i >= p.dpi_stages.len() {
+        let old_len = p.dpi_stages.len();
+        p.dpi_stages.resize(i + 1, 0);
+        if !p.dpi_stages_y.is_empty() {
+            p.dpi_stages_y.resize(i + 1, 0);
+        }
+        if !p.stage_colors.is_empty() {
+            for ci in old_len..=i {
+                p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[ci]);
+            }
+        }
+    }
+    if let Some(slot) = p.dpi_stages.get_mut(i) {
+        if *slot == 0 {
+            *slot = fill;
+            if let Some(y) = p.dpi_stages_y.get_mut(i) {
+                *y = 0;
+            }
+        }
+    }
+}
+
+/// Fiziksel `i` yuvasını sırasını kaydırmadan açar ya da `0` yaparak kapatır; son açık yuvanın
+/// kapatılmasını reddeder ve etkin yuva kapatılırsa en yakın açık yuvaya taşır.
+pub fn toggle_stage_slot(p: &mut Profile, i: usize, enabled: bool) -> Result<(), String> {
+    if i >= MAX_STAGES {
+        return Err(
+            crate::i18n::pick("No such stage", "不存在该档位", "Böyle bir kademe yok").into(),
+        );
+    }
+    if enabled {
+        enable_stage(p, i);
+        return Ok(());
+    }
+    if i >= p.dpi_stages.len() || p.dpi_stages[i] == 0 {
+        return Ok(());
+    }
+    if enabled_stage_count(&p.dpi_stages) <= 1 {
+        return Err(crate::i18n::pick(
+            "At least one DPI stage must remain enabled",
+            "至少需保留一个启用的 DPI 档位",
+            "En az bir DPI kademesi kalmalı",
+        )
+        .into());
+    }
+    p.dpi_stages[i] = 0;
+    if let Some(y) = p.dpi_stages_y.get_mut(i) {
+        *y = 0;
+    }
+    let active = usize::from(p.active_stage);
+    if active >= p.dpi_stages.len() || p.dpi_stages[active] == 0 {
+        p.active_stage = rehome_active_stage(&p.dpi_stages, i);
+    }
+    Ok(())
+}
+
+/// `i`. kademeyi siler ya da seyrek fiziksel yuva tablosunda `0` yaparak kapatır (en az 1 etkin
+/// kademe kalır); öteki fiziksel yuvaların sırası kaymaz, etkin kademe açık bir yuvada kalır.
+#[cfg(test)]
+pub fn remove_stage(p: &mut Profile, i: usize) -> Result<(), String> {
+    if i >= p.dpi_stages.len() || p.dpi_stages[i] == 0 {
+        return Err(
+            crate::i18n::pick("No such stage", "不存在该档位", "Böyle bir kademe yok").into(),
+        );
+    }
+    if enabled_stage_count(&p.dpi_stages) <= 1 {
+        return Err(crate::i18n::pick(
+            "At least one DPI stage must remain enabled",
+            "至少需保留一个启用的 DPI 档位",
+            "En az bir DPI kademesi kalmalı",
+        )
+        .into());
+    }
+    if p.dpi_stages.contains(&0) {
+        return toggle_stage_slot(p, i, false);
     }
     p.dpi_stages.remove(i);
+    if i < p.dpi_stages_y.len() {
+        p.dpi_stages_y.remove(i);
+    }
+    if i < p.stage_colors.len() {
+        p.stage_colors.remove(i);
+    }
+    if let Some(mask) = p.stage_color_mask {
+        let low = mask & ((1u8 << i) - 1);
+        let high = (mask >> (i + 1)) << i;
+        p.stage_color_mask = Some(low | high);
+    }
     let active = usize::from(p.active_stage);
     let fixed = if i < active { active - 1 } else { active };
     p.active_stage = fixed.min(p.dpi_stages.len() - 1) as u8;
@@ -786,8 +1228,47 @@ pub fn set_stage(p: &mut Profile, i: usize, dpi: u32) {
     }
 }
 
-pub(super) fn round_dpi(v: u32) -> u32 {
-    ((v.saturating_add(24) / 50) * 50).clamp(DPI_MIN, DPI_MAX)
+/// Bağımsız X/Y DPI kipini açar ya da kapatır (`0` = X değerini izler, `Some(false)` donanım Y'yi X'e eşitler).
+pub fn set_xy_dpi(p: &mut Profile, enabled: bool) {
+    if enabled {
+        p.xy_dpi = Some(true);
+        if p.dpi_stages_y.len() != p.dpi_stages.len() {
+            p.dpi_stages_y.resize(p.dpi_stages.len(), 0);
+        }
+    } else {
+        p.xy_dpi = Some(false);
+        p.dpi_stages_y.clear();
+    }
+}
+
+/// `i`. fiziksel yuvanın Y ekseni DPI değerini ayarlar (`X` ile aynıysa `0` olarak bağlı tutar).
+pub fn set_stage_y(p: &mut Profile, i: usize, dpi_y: u32) {
+    let Some(&x) = p.dpi_stages.get(i) else {
+        return;
+    };
+    if x == 0 {
+        return;
+    }
+    p.xy_dpi = Some(true);
+    if p.dpi_stages_y.len() != p.dpi_stages.len() {
+        p.dpi_stages_y.resize(p.dpi_stages.len(), 0);
+    }
+    let rounded = round_dpi(dpi_y);
+    p.dpi_stages_y[i] = if rounded == x { 0 } else { rounded };
+}
+
+/// `i`. fiziksel yuvanın RGB rengini ayarlar; dokunulmamış diğer yuvaların donanım renklerini ezmez.
+pub fn set_stage_color(p: &mut Profile, i: usize, rgb: [u8; 3]) {
+    if i >= p.dpi_stages.len() || i >= MAX_STAGES {
+        return;
+    }
+    let prev_mask = p.effective_color_mask();
+    while p.stage_colors.len() <= i {
+        let ci = p.stage_colors.len();
+        p.stage_colors.push(apex_proto::DEFAULT_STAGE_COLORS[ci]);
+    }
+    p.stage_colors[i] = rgb;
+    p.stage_color_mask = Some(prev_mask | (1u8 << i));
 }
 
 /// Sayı kutusuna (`SpinBox`) yazılan ham metni doğrular: yalnızca `[min, max]` aralığındaki
@@ -801,7 +1282,10 @@ pub fn parse_spin_input(text: &str, min: i32, max: i32) -> Option<i32> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpinTarget {
     MouseStage { profile: String, index: usize },
+    MouseStageY { profile: String, index: usize },
     MouseSleep { profile: String },
+    MouseSensX { profile: String },
+    MouseSensY { profile: String },
     SwitchDelay,
     OsdDuration,
     ScreenWidgetSize,
@@ -829,6 +1313,20 @@ impl PendingSpin {
                 }
                 st.edit_profile(profile, |p| *p = next).is_some()
             }
+            SpinTarget::MouseStageY { profile, index } => {
+                let Some(cur) = st.cfg.profile(profile) else {
+                    return false;
+                };
+                if !cur.is_xy_dpi_independent() {
+                    return false;
+                }
+                let mut next = cur.clone();
+                set_stage_y(&mut next, *index, self.value.max(0) as u32);
+                if next == *cur {
+                    return false;
+                }
+                st.edit_profile(profile, |p| *p = next).is_some()
+            }
             SpinTarget::MouseSleep { profile } => {
                 let Some(cur) = st.cfg.profile(profile) else {
                     return false;
@@ -841,6 +1339,32 @@ impl PendingSpin {
                     return false;
                 }
                 st.edit_profile(profile, |p| p.sleep_s = val).is_some()
+            }
+            SpinTarget::MouseSensX { profile } => {
+                let Some(cur) = st.cfg.profile(profile) else {
+                    return false;
+                };
+                if cur.x_sensitivity.is_none() && cur.y_sensitivity.is_none() {
+                    return false;
+                }
+                let val = Some(self.value.clamp(SENSITIVITY_RANGE.0, SENSITIVITY_RANGE.1) as u8);
+                if cur.x_sensitivity == val {
+                    return false;
+                }
+                st.edit_profile(profile, |p| p.x_sensitivity = val).is_some()
+            }
+            SpinTarget::MouseSensY { profile } => {
+                let Some(cur) = st.cfg.profile(profile) else {
+                    return false;
+                };
+                if cur.x_sensitivity.is_none() && cur.y_sensitivity.is_none() {
+                    return false;
+                }
+                let val = Some(self.value.clamp(SENSITIVITY_RANGE.0, SENSITIVITY_RANGE.1) as u8);
+                if cur.y_sensitivity == val {
+                    return false;
+                }
+                st.edit_profile(profile, |p| p.y_sensitivity = val).is_some()
             }
             SpinTarget::SwitchDelay => {
                 let before = st.cfg.switch_delay_ms;
@@ -923,6 +1447,24 @@ mod tests {
         assert_eq!(p.dpi_stages[0], 50);
         set_stage(&mut p, 9, 800);
         assert_eq!(p.dpi_stages.len(), 2);
+    }
+
+    #[test]
+    fn sparse_stages_preserve_physical_indices_without_shifting() {
+        let mut p = prof(&[0, 800, 1000, 0, 0, 0, 0, 0], 2);
+        // Yuva 1 kapatılınca yuva 2 dizin 2'de kalır, kaymaz.
+        remove_stage(&mut p, 1).unwrap();
+        assert_eq!(p.dpi_stages, vec![0, 0, 1000, 0, 0, 0, 0, 0]);
+        assert_eq!(p.active_stage, 2);
+        // Son etkin yuva kapatılamaz.
+        assert!(remove_stage(&mut p, 2).is_err());
+        // Yeni kademe eklemek ilk uygun boşluğu doldurur; 0 girilmesi asla sessiz kapatmaz.
+        add_stage(&mut p).unwrap();
+        assert_eq!(p.dpi_stages, vec![0, 0, 1000, 1400, 0, 0, 0, 0]);
+        set_stage(&mut p, 2, 0);
+        assert_eq!(p.dpi_stages[2], 50);
+        enable_stage(&mut p, 0);
+        assert!(p.dpi_stages[0] >= 50);
     }
 
     #[test]
@@ -1130,6 +1672,50 @@ mod tests {
         s2.set_switch_delay(5);
         assert_eq!(s2.cfg.switch_delay_ms, 300);
         assert!(s2.dirty);
+    }
+
+    #[test]
+    fn empty_config_first_profile_creation_and_concurrent_hub_import() {
+        let mut st = EditState::new(Config::default());
+        assert!(st.cfg.profiles.is_empty());
+        st.create_profile("Günlük", None).unwrap();
+        assert_eq!(
+            st.cfg.default_profile, "",
+            "creating first profile on empty config must stay local until explicitly set as default"
+        );
+        assert_eq!(st.selected, "Günlük");
+        st.set_default("Günlük");
+        assert_eq!(st.cfg.default_profile, "Günlük");
+
+        crate::i18n::with_locale(crate::i18n::Locale::En, || {
+            assert_eq!(
+                st.create_profile("", None).unwrap_err(),
+                "Profile name cannot be empty"
+            );
+        });
+        crate::i18n::with_locale(crate::i18n::Locale::ZhCn, || {
+            assert_eq!(
+                st.create_profile("Günlük", None).unwrap_err(),
+                "已存在名为“Günlük”的配置"
+            );
+        });
+
+        let mut empty = EditState::new(Config::default());
+        empty.set_battery_notify(false);
+        let sent = empty.auto_save_config().unwrap();
+        empty.set_osd_duration(2500);
+        let mut returned = sent.clone();
+        returned.profiles.push(Profile {
+            name: "Varsayılan".into(),
+            dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+            active_stage: 2,
+            ..Profile::default()
+        });
+        empty.apply_auto_saved(&sent, returned);
+        assert_eq!(empty.cfg.profiles.len(), 1);
+        assert_eq!(empty.selected, "Varsayılan");
+        assert_eq!(empty.cfg.osd.duration_ms, 2500);
+        assert!(empty.dirty);
     }
 
     #[test]
@@ -1533,5 +2119,78 @@ mod tests {
         st.chip_clicked(WidgetKind::Dpi, String::new());
         assert!(p_widget.apply(&mut st));
         assert_eq!(st.widget().unwrap().1.size, 32);
+    }
+
+    #[test]
+    fn slot_toggle_xy_dpi_colors_and_sensor_sensitivity_drafts() {
+        let mut p = prof(&[800, 1600, 3200], 1);
+        set_xy_dpi(&mut p, true);
+        set_stage_y(&mut p, 1, 2000);
+        set_stage_color(&mut p, 2, [12, 34, 56]);
+        assert_eq!(p.effective_stages_y(), Some(vec![800, 2000, 3200]));
+
+        // Toggling off active slot 1 keeps physical indices [800, 0, 3200] and rehomes active_stage to 2.
+        toggle_stage_slot(&mut p, 1, false).unwrap();
+        assert_eq!(p.dpi_stages, vec![800, 0, 3200]);
+        assert_eq!(p.active_stage, 2);
+        assert_eq!(p.stage_colors[2], [12, 34, 56]);
+
+        // Toggling off slot 0 leaves only slot 2 enabled; disabling slot 2 (the last enabled slot) is refused.
+        toggle_stage_slot(&mut p, 0, false).unwrap();
+        assert!(toggle_stage_slot(&mut p, 2, false).is_err());
+        assert_eq!(p.dpi_stages, vec![0, 0, 3200]);
+
+        // Re-enabling slot 1 restores a valid DPI value without touching slot 2.
+        toggle_stage_slot(&mut p, 1, true).unwrap();
+        assert!(p.dpi_stages[1] >= 50);
+        assert_eq!(p.dpi_stages[2], 3200);
+
+        // Sensor X/Y sensitivity SpinBox drafts apply only when sensitivity override is active.
+        let mut st = EditState::new(Config {
+            profiles: vec![Profile {
+                name: "A".into(),
+                x_sensitivity: Some(100),
+                y_sensitivity: Some(100),
+                dpi_stages_y: vec![0, 0, 0],
+                ..Profile::default()
+            }],
+            ..Config::default()
+        });
+        assert!(PendingSpin {
+            target: SpinTarget::MouseSensX { profile: "A".into() },
+            value: 145,
+        }
+        .apply(&mut st));
+        assert!(PendingSpin {
+            target: SpinTarget::MouseSensY { profile: "A".into() },
+            value: 75,
+        }
+        .apply(&mut st));
+        assert!(PendingSpin {
+            target: SpinTarget::MouseStageY {
+                profile: "A".into(),
+                index: 0,
+            },
+            value: 1250,
+        }
+        .apply(&mut st));
+        assert_eq!(st.cfg.profiles[0].x_sensitivity, Some(145));
+        assert_eq!(st.cfg.profiles[0].y_sensitivity, Some(75));
+        assert_eq!(st.cfg.profiles[0].dpi_stages_y[0], 1250);
+
+        // Sanitized profile TOML export/import deduplicates names and never auto-activates on empty config.
+        let tmp = std::env::temp_dir().join(format!("apexpanel-prof-imp-{}.toml", std::process::id()));
+        crate::config::save_profile_toml(&tmp, &st.cfg.profiles[0]).unwrap();
+        let (loaded_list, warns) = crate::config::load_imported_profiles(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(warns.is_empty(), "{warns:?}");
+        let added = st.import_profiles(loaded_list.clone()).unwrap();
+        assert_eq!(added, vec!["A (2)"]);
+        assert_eq!(st.selected, "A (2)");
+
+        let mut empty_st = EditState::new(Config::default());
+        let added_empty = empty_st.import_profiles(loaded_list).unwrap();
+        assert_eq!(added_empty, vec!["A"]);
+        assert_eq!(empty_st.cfg.default_profile, "", "import into empty config must not set default_profile");
     }
 }

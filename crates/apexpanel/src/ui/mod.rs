@@ -10,7 +10,7 @@ pub(crate) mod devopts;
 mod filedlg;
 mod keys;
 mod keys_page;
-mod model;
+pub(crate) mod model;
 mod mouse_page;
 mod overview_page;
 mod profiles_page;
@@ -47,8 +47,52 @@ pub(crate) const PENCERE_BASLIGI: &str = "ApexPanel";
 /// Tek örnek kilidi: ayar süreci yaşadığı sürece (pencere kapandıktan sonraki kayıt dahil) durur.
 const AYAR_KILIDI: &str = "Local\\ApexPanel-Ayar";
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+use crate::wide;
+
+/// `VecModel<T>` içeriğini yalnızca değişen satırlara dokunarak eşitler.
+pub(super) fn sync_model<T: Clone + PartialEq + 'static>(
+    model: slint::ModelRc<T>,
+    items: &[T],
+) {
+    use slint::Model;
+    let Some(vm) = model.as_any().downcast_ref::<slint::VecModel<T>>() else {
+        return;
+    };
+    for (i, item) in items.iter().enumerate() {
+        if i >= vm.row_count() {
+            vm.push(item.clone());
+        } else if vm.row_data(i).as_ref() != Some(item) {
+            vm.set_row_data(i, item.clone());
+        }
+    }
+    while vm.row_count() > items.len() {
+        vm.remove(vm.row_count() - 1);
+    }
+}
+
+/// Sayfa başlığındaki profil açılır listesini (yerelleştirilmiş gösterim adlarıyla) ve seçili sırasını eşitler.
+pub(super) fn sync_profile_list(
+    current_model: slint::ModelRc<slint::SharedString>,
+    set_model: impl FnOnce(slint::ModelRc<slint::SharedString>),
+    set_index: impl FnOnce(i32),
+    raw_names: &[String],
+    selected_raw: &str,
+) {
+    use slint::Model;
+    let shared: Vec<slint::SharedString> = raw_names
+        .iter()
+        .map(|n| crate::i18n::display_profile_name(n, raw_names).into())
+        .collect();
+    let current: Vec<slint::SharedString> = current_model.iter().collect();
+    if current != shared {
+        set_model(slint::ModelRc::new(slint::VecModel::from(shared)));
+    }
+    set_index(
+        raw_names
+            .iter()
+            .position(|n| n == selected_raw)
+            .map_or(-1, |i| i as i32),
+    );
 }
 
 /// Bir ayar süreci (`--ui`) hâlâ çalışıyor mu?
@@ -163,7 +207,9 @@ impl Shell {
     pub fn ok_data(res: Result<PipeResponse, ClientError>) -> Result<serde_json::Value, String> {
         match res {
             Err(e) => Err(e.to_string()),
-            Ok(r) if !r.ok => Err(r.error.unwrap_or_else(|| "bilinmeyen hata".into())),
+            Ok(r) if !r.ok => Err(r.error.unwrap_or_else(|| {
+                crate::i18n::pick("unknown error", "未知错误", "bilinmeyen hata").into()
+            })),
             Ok(r) => Ok(r.data.unwrap_or_default()),
         }
     }
@@ -369,6 +415,36 @@ impl Shell {
         self.refresh_all();
     }
 
+    /// Pencereyi yeniden açmadan dili, gömülü Slint çevirilerini ve CJK yazı tipini anında uygular.
+    pub fn apply_locale(&self, loc: crate::i18n::Locale) {
+        crate::i18n::set_global_locale(loc);
+        let _ = slint::select_bundled_translation(loc.slint_code());
+        if let Some(w) = self.win.upgrade() {
+            apply_fonts_for(&w.global::<Theme>(), loc);
+            keys_page::refresh_static_lists(&w);
+        }
+        let status_res = match self.last_status.borrow().clone() {
+            Some(st) => Ok(st),
+            None => Err(ClientError::NoServer),
+        };
+        let cv = view::conn_view(&status_res);
+        if let Some(w) = self.win.upgrade() {
+            let s = w.global::<ShellState>();
+            s.set_conn_title(cv.title.as_str().into());
+            s.set_conn_detail(cv.detail.as_str().into());
+        }
+        *self.last_conn.borrow_mut() = cv;
+        self.refresh_status_bar();
+        self.show_banner();
+    }
+
+    /// Kullanıcının dil seçimini kaydedilecek duruma yazar ve arayüzü anında yeniler.
+    pub fn select_language(&self, pref: crate::i18n::LanguagePref) {
+        self.state.borrow_mut().set_language(pref);
+        self.apply_locale(pref.resolve());
+        self.refresh_all();
+    }
+
     /// Düzenlenen profil ya da config yerine geçtiğinde geçersiz kalan arayüz durumları.
     fn reset_transient(&self) {
         self.reset_spin_inputs();
@@ -386,6 +462,7 @@ impl Shell {
             return;
         };
         let st = self.state.borrow();
+        let loaded = self.loaded.get();
         win.global::<ShellState>().set_dirty(st.dirty);
         let names = st.profile_names();
         overview_page::refresh(
@@ -393,18 +470,28 @@ impl Shell {
             &st,
             self.last_status.borrow().as_ref(),
             &self.last_conn.borrow(),
+            loaded,
         );
-        mouse_page::refresh(&win, &names, &st.selected, st.profile());
-        keys_page::refresh(&win, &names, &st.selected, st.profile());
+        mouse_page::refresh(&win, loaded, &names, &st.selected, st.profile());
+        keys_page::refresh(&win, loaded, &names, &st.selected, st.profile());
         let active = self.active_profile.borrow();
-        profiles_page::refresh(&win, &st, &active);
-        let strip = view::profile_strip(&st.selected, &active).unwrap_or_default();
+        profiles_page::refresh(&win, &st, &active, loaded);
+        let sel_disp = crate::i18n::display_profile_name(&st.selected, &names);
+        let act_disp = if active.is_empty() {
+            ""
+        } else {
+            crate::i18n::display_profile_name(&active, &names)
+        };
+        let strip = if st.selected == *active {
+            None
+        } else {
+            view::profile_strip(sel_disp, act_disp)
+        }
+        .unwrap_or_default();
         win.global::<ShellState>().set_strip_text(strip.into());
         drop(active);
-        // Profil yokken (fare henüz bağlanmadı) config boştur; kaydetmek yeni profilleri silerdi.
-        let ready = self.loaded.get() && !st.cfg.profiles.is_empty();
-        screen_page::refresh(self, &win, &st, ready);
-        battery_page::refresh(&win, &st, ready);
+        screen_page::refresh(self, &win, &st, loaded);
+        battery_page::refresh(&win, &st, loaded);
         about_page::refresh(&win, &st);
         drop(st);
         self.schedule_apply(&win);
@@ -456,12 +543,6 @@ impl Shell {
     /// Config şu an kaydedilemiyorsa nedeni.
     fn blocked(&self) -> Option<String> {
         let st = self.state.borrow();
-        if st.cfg.profiles.is_empty() {
-            return Some(
-                "Henüz profil yok (fare bağlanınca oluşur); kaydedilirse profiller silinirdi."
-                    .into(),
-            );
-        }
         st.cfg
             .profiles
             .iter()
@@ -545,7 +626,12 @@ impl Shell {
                             Err(e) => {
                                 sh.awaiting_device.set(false);
                                 sh.set_apply(view::Apply::Failed);
-                                sh.info_retry(format!("Uygulanamadı: {e}"));
+                                let msg = match crate::i18n::locale() {
+                                    crate::i18n::Locale::En => format!("Could not apply: {e}"),
+                                    crate::i18n::Locale::ZhCn => format!("无法应用：{e}"),
+                                    crate::i18n::Locale::Tr => format!("Uygulanamadı: {e}"),
+                                };
+                                sh.info_retry(msg);
                             }
                         }
                     });
@@ -637,7 +723,7 @@ impl Shell {
             s.set_driver_conflict(st.is_some_and(|s| s.driver_conflict));
             s.set_driver_leftover(st.is_some_and(|s| s.driver_leftover));
             let edit = self.state.borrow();
-            overview_page::refresh(&w, &edit, st, &cv);
+            overview_page::refresh(&w, &edit, st, &cv, self.loaded.get());
             about_page::refresh(&w, &edit);
         }
         if let Ok(st) = &r {
@@ -684,9 +770,21 @@ impl Shell {
             *self.active_profile.borrow_mut() = active;
             if let Some(w) = self.win.upgrade() {
                 let st = self.state.borrow();
+                let names = st.profile_names();
                 let act = self.active_profile.borrow();
-                profiles_page::refresh(&w, &st, &act);
-                let strip = view::profile_strip(&st.selected, &act).unwrap_or_default();
+                profiles_page::refresh(&w, &st, &act, self.loaded.get());
+                let sel_disp = crate::i18n::display_profile_name(&st.selected, &names);
+                let act_disp = if act.is_empty() {
+                    ""
+                } else {
+                    crate::i18n::display_profile_name(&act, &names)
+                };
+                let strip = if st.selected == *act {
+                    None
+                } else {
+                    view::profile_strip(sel_disp, act_disp)
+                }
+                .unwrap_or_default();
                 w.global::<ShellState>().set_strip_text(strip.into());
             }
         }
@@ -720,8 +818,13 @@ impl Shell {
             sh.loading.set(false);
             let missing = matches!(res, Err(ClientError::NoServer));
             match Shell::ok_data(res).and_then(|d| {
-                serde_json::from_value::<crate::config::Config>(d)
-                    .map_err(|e| format!("Ayarlar çözülemedi: {e}"))
+                serde_json::from_value::<crate::config::Config>(d).map_err(|e| {
+                    match crate::i18n::locale() {
+                        crate::i18n::Locale::En => format!("Could not parse settings: {e}"),
+                        crate::i18n::Locale::ZhCn => format!("无法解析设置：{e}"),
+                        crate::i18n::Locale::Tr => format!("Ayarlar çözülemedi: {e}"),
+                    }
+                })
             }) {
                 Ok(cfg) => {
                     if sh.saving.get() || sh.save_gen.get() != gen || sh.state.borrow().dirty {
@@ -729,19 +832,30 @@ impl Shell {
                     }
                     sh.loaded_revision.set(revision);
                     if !sh.loaded.get() {
+                        let loc = cfg.language.resolve();
                         *sh.state.borrow_mut() = EditState::new(cfg);
                         sh.loaded.set(true);
+                        sh.apply_locale(loc);
                         sh.refresh_all();
                     } else {
+                        let loc = cfg.language.resolve();
                         let changed = sh.state.borrow_mut().sync_saved(cfg);
                         if changed {
                             sh.reset_transient();
+                            sh.apply_locale(loc);
                             sh.refresh_all();
                         }
                     }
                 }
                 Err(_) if missing => {}
-                Err(e) => sh.info(format!("Ayarlar yüklenemedi: {e}"), true),
+                Err(e) => {
+                    let msg = match crate::i18n::locale() {
+                        crate::i18n::Locale::En => format!("Could not load settings: {e}"),
+                        crate::i18n::Locale::ZhCn => format!("无法加载设置：{e}"),
+                        crate::i18n::Locale::Tr => format!("Ayarlar yüklenemedi: {e}"),
+                    };
+                    sh.info(msg, true);
+                }
             }
         });
     }
@@ -776,14 +890,18 @@ impl Shell {
     /// Yalnızca ekran bölümünü kaydeder (öteki sayfaların bekleyen düzenlemeleri uygulanmaz);
     /// sonucu `then`e bildirir.
     fn save_screen_then(self: &Rc<Self>, then: impl FnOnce(&Rc<Shell>, bool) + 'static) {
-        let profiles_empty = {
-            let st = self.state.borrow();
-            st.saved.profiles.is_empty()
-        };
         let refuse = if self.saving.get() {
-            Some("Kayıt sürüyor; bitince yeniden deneyin.")
-        } else if profiles_empty {
-            Some("Henüz profil yok (fare bağlanınca oluşur); tasarım kaydedilemez.")
+            Some(crate::i18n::pick(
+                "Save in progress; please try again in a moment.",
+                "正在保存设置，请稍后再试。",
+                "Kayıt sürüyor; bitince yeniden deneyin.",
+            ))
+        } else if !self.loaded.get() {
+            Some(crate::i18n::pick(
+                "Settings are not loaded yet; try again in a few seconds.",
+                "设置尚未加载完成，请几秒后再试。",
+                "Ayarlar henüz yüklenmedi; birkaç saniye içinde yeniden deneyin.",
+            ))
         } else {
             None
         };
@@ -842,7 +960,11 @@ impl Shell {
                 let mut ok = false;
                 match Shell::ok_data(res) {
                     Err(e) => {
-                        let text = format!("Kaydedilemedi: {e}");
+                        let text = match crate::i18n::locale() {
+                            crate::i18n::Locale::En => format!("Could not save: {e}"),
+                            crate::i18n::Locale::ZhCn => format!("保存失败：{e}"),
+                            crate::i18n::Locale::Tr => format!("Kaydedilemedi: {e}"),
+                        };
                         sh.set_apply(view::Apply::Failed);
                         sh.info_retry(text);
                         // Arada yeni düzenleme yapıldıysa o da gönderilir; aynısı yinelenmez.
@@ -887,7 +1009,14 @@ impl Shell {
                             }
                             None => {
                                 sh.set_apply(view::Apply::Failed);
-                                sh.info_retry("Kaydedildi ama cevap çözülemedi.".into());
+                                sh.info_retry(
+                                    crate::i18n::pick(
+                                        "Saved, but response could not be parsed.",
+                                        "已保存，但返回结果无法解析。",
+                                        "Kaydedildi ama cevap çözülemedi.",
+                                    )
+                                    .into(),
+                                );
                             }
                         }
                     }
@@ -1033,6 +1162,34 @@ fn terminate_process(code: i32) -> ! {
     std::process::exit(code);
 }
 
+/// Elle `--ui` açıldığında arka plan hizmeti (`Local\ApexPanel-Arka`) çalışmıyorsa yalın kipte
+/// başlatır ve boru hazır olana dek kısa süre bekler (yalnız gerçek `--ui` sürecinde çağrılır).
+fn ensure_hub_running() {
+    if mutex_exists(crate::ARKA_KILIDI) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    if let Some(dir) = exe.parent().filter(|p| !p.as_os_str().is_empty()) {
+        cmd.current_dir(dir);
+    }
+    if cmd.spawn().is_err() {
+        return;
+    }
+    let pipe_wide = wide(PIPE_NAME);
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_millis(1500) {
+        // SAFETY: pipe_wide sıfır sonlandırmalıdır ve çağrı boyunca yaşar.
+        if unsafe { windows_sys::Win32::System::Pipes::WaitNamedPipeW(pipe_wide.as_ptr(), 50) } != 0
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 /// Ayar penceresini çalıştırır; çıkış kodunu döndürür.
 pub fn run() -> i32 {
     let name = wide(AYAR_KILIDI);
@@ -1047,12 +1204,21 @@ pub fn run() -> i32 {
         return 0;
     }
 
+    ensure_hub_running();
+
+    let initial_loc = crate::config::Config::load(&crate::config::app_dir().join("config.toml"))
+        .0
+        .language
+        .resolve();
+    crate::i18n::set_global_locale(initial_loc);
+
     let pencere = match AppWindow::new() {
         Ok(p) => p,
         Err(_) => return 1,
     };
 
-    apply_fonts(&pencere.global::<Theme>());
+    let _ = slint::select_bundled_translation(initial_loc.slint_code());
+    apply_fonts_for(&pencere.global::<Theme>(), initial_loc);
     pencere_simgesi(&pencere);
     winsize::apply(&pencere);
 
@@ -1144,32 +1310,51 @@ pub fn run() -> i32 {
     terminate_process(code);
 }
 
-/// Yazı tipi ailelerini sistemde olana göre seçer: (gövde, başlık, simge).
-/// Windows 11'de "Segoe UI Variable" (`SegUIVar.ttf`) ve "Segoe Fluent Icons" (`SegoeIcons.ttf`)
-/// vardır; Windows 10'da "Segoe UI" ve "Segoe MDL2 Assets" (kod noktaları aynı) kullanılır.
-pub(crate) fn font_families(
+/// Yazı tipi ailelerini sistemde olana ve dile göre seçer: (gövde, başlık, simge).
+/// Çince (`Locale::ZhCn`) seçildiğinde CJK glifleri için `Microsoft YaHei UI` (`msyh.ttc`/`msyh.ttf`)
+/// yeğlenir; öteki dillerde Windows 11'de `Segoe UI Variable`, Windows 10'da `Segoe UI` kullanılır.
+pub(crate) fn font_families_for_locale(
     fonts_dir: &std::path::Path,
+    loc: crate::i18n::Locale,
 ) -> (&'static str, &'static str, &'static str) {
-    let (text, display) = if fonts_dir.join("SegUIVar.ttf").exists() {
-        ("Segoe UI Variable Text", "Segoe UI Variable Display")
-    } else {
-        ("Segoe UI", "Segoe UI")
-    };
     let icon = if fonts_dir.join("SegoeIcons.ttf").exists() {
         "Segoe Fluent Icons"
     } else {
         "Segoe MDL2 Assets"
     };
+    if loc == crate::i18n::Locale::ZhCn
+        && (fonts_dir.join("msyh.ttc").exists() || fonts_dir.join("msyh.ttf").exists())
+    {
+        return ("Microsoft YaHei UI", "Microsoft YaHei UI", icon);
+    }
+    let (text, display) = if fonts_dir.join("SegUIVar.ttf").exists() {
+        ("Segoe UI Variable Text", "Segoe UI Variable Display")
+    } else {
+        ("Segoe UI", "Segoe UI")
+    };
     (text, display, icon)
 }
 
-/// `Theme` yazı tiplerini sistemdeki yazı tiplerine göre ayarlar.
-pub(crate) fn apply_fonts(tema: &Theme<'_>) {
+#[cfg(test)]
+pub(crate) fn font_families(
+    fonts_dir: &std::path::Path,
+) -> (&'static str, &'static str, &'static str) {
+    font_families_for_locale(fonts_dir, crate::i18n::Locale::Tr)
+}
+
+/// `Theme` yazı tiplerini sistemdeki yazı tiplerine ve seçili dile göre ayarlar.
+pub(crate) fn apply_fonts_for(tema: &Theme<'_>, loc: crate::i18n::Locale) {
     let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
-    let (text, display, icon) = font_families(&std::path::Path::new(&windows).join("Fonts"));
+    let (text, display, icon) =
+        font_families_for_locale(&std::path::Path::new(&windows).join("Fonts"), loc);
     tema.set_font_text(text.into());
     tema.set_font_display(display.into());
     tema.set_icon_font(icon.into());
+}
+
+#[cfg(test)]
+pub(crate) fn apply_fonts(tema: &Theme<'_>) {
+    apply_fonts_for(tema, crate::i18n::locale());
 }
 
 /// Başlık çubuğu ve görev çubuğu simgesini exe kaynağından verir. winit penceresi olay döngüsü
@@ -1198,8 +1383,85 @@ fn one_getir() {
     crate::winfront::bring_to_front(PENCERE_BASLIGI, None);
 }
 
+/// Ortak Slint yazılım çizicisi test platformu (`D6`): iş parçacığı başına yalıtımlı pencere tutar.
+#[cfg(test)]
+pub(super) mod test_platform {
+    use slint::platform::software_renderer::{
+        MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    thread_local! {
+        pub static TEST_WIN: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+        static DEFAULT_SIZE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((960, 640)) };
+    }
+
+    struct PlatformImpl;
+
+    impl slint::platform::Platform for PlatformImpl {
+        fn create_window_adapter(
+            &self,
+        ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            let (w, h) = DEFAULT_SIZE.with(std::cell::Cell::get);
+            win.set_size(slint::PhysicalSize::new(w, h));
+            TEST_WIN.with(|slot| *slot.borrow_mut() = Some(win.clone()));
+            Ok(win)
+        }
+    }
+
+    pub fn init() {
+        DEFAULT_SIZE.with(|c| c.set((960, 640)));
+        let _ = slint::platform::set_platform(Box::new(PlatformImpl));
+    }
+
+    pub fn init_with_size(w: u32, h: u32) {
+        DEFAULT_SIZE.with(|c| c.set((w, h)));
+        let _ = slint::platform::set_platform(Box::new(PlatformImpl));
+    }
+
+    pub fn render(buf: &mut [Rgb565Pixel], stride: usize) {
+        slint::platform::update_timers_and_animations();
+        TEST_WIN.with(|w| {
+            if let Some(win) = w.borrow().as_ref() {
+                win.draw_if_needed(|renderer| {
+                    renderer.render(buf, stride);
+                });
+            }
+        });
+        slint::platform::update_timers_and_animations();
+    }
+
+    pub fn render_rgba(width: u32, height: u32) -> image::RgbaImage {
+        let (w, h) = (width as usize, height as usize);
+        let mut raw = vec![Rgb565Pixel(0); w * h];
+        TEST_WIN.with(|win| {
+            if let Some(sw) = win.borrow().as_ref() {
+                sw.request_redraw();
+            }
+        });
+        render(&mut raw, w);
+        let mut img = image::RgbaImage::new(width, height);
+        for (y, row) in raw.chunks_exact(w).enumerate() {
+            for (x, px) in row.iter().enumerate() {
+                let v = px.0;
+                let r5 = ((v >> 11) & 0x1f) as u8;
+                let g6 = ((v >> 5) & 0x3f) as u8;
+                let b5 = (v & 0x1f) as u8;
+                let r = (r5 << 3) | (r5 >> 2);
+                let g = (g6 << 2) | (g6 >> 4);
+                let b = (b5 << 3) | (b5 >> 2);
+                img.put_pixel(x as u32, y as u32, image::Rgba([r, g, b, 255]));
+            }
+        }
+        img
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_platform::{init as init_test_platform, render, TEST_WIN};
     use super::*;
 
     #[test]
@@ -1230,6 +1492,11 @@ mod tests {
             font_families(&dir),
             ("Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe Fluent Icons")
         );
+        std::fs::write(dir.join("msyh.ttc"), b"").unwrap();
+        assert_eq!(
+            font_families_for_locale(&dir, crate::i18n::Locale::ZhCn),
+            ("Microsoft YaHei UI", "Microsoft YaHei UI", "Segoe Fluent Icons")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1246,49 +1513,12 @@ mod tests {
         assert!(!mutex_exists(&name));
     }
 
-    thread_local! {
-        static TEST_WIN: RefCell<Option<Rc<slint::platform::software_renderer::MinimalSoftwareWindow>>> =
-            const { RefCell::new(None) };
-    }
-
-    struct TestPlatform;
-
-    impl slint::platform::Platform for TestPlatform {
-        fn create_window_adapter(
-            &self,
-        ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
-            let win = slint::platform::software_renderer::MinimalSoftwareWindow::new(
-                slint::platform::software_renderer::RepaintBufferType::ReusedBuffer,
-            );
-            win.set_size(slint::PhysicalSize::new(960, 640));
-            TEST_WIN.with(|w| *w.borrow_mut() = Some(win.clone()));
-            Ok(win)
-        }
-    }
-
-    fn init_test_platform() {
-        // Slint 1.19 `GLOBAL_CONTEXT` iş parçacığına özeldir; her test iş parçacığı kendi
-        // yazılım platformunu kurmalıdır (`AlreadySet` güvenle yoksayılır).
-        let _ = slint::platform::set_platform(Box::new(TestPlatform));
-    }
-
     fn pump() {
         thread_local! {
             static BUF: RefCell<Vec<slint::platform::software_renderer::Rgb565Pixel>> =
                 RefCell::new(vec![slint::platform::software_renderer::Rgb565Pixel(0); 960 * 640]);
         }
-        slint::platform::update_timers_and_animations();
-        TEST_WIN.with(|w| {
-            if let Some(win) = w.borrow().as_ref() {
-                BUF.with(|b| {
-                    let mut buf = b.borrow_mut();
-                    win.draw_if_needed(|renderer| {
-                        renderer.render(&mut buf, 960);
-                    });
-                });
-            }
-        });
-        slint::platform::update_timers_and_animations();
+        BUF.with(|b| render(&mut b.borrow_mut(), 960));
     }
 
     fn press_key(win: &AppWindow, key: slint::SharedString) {
@@ -1478,7 +1708,12 @@ mod tests {
         win.global::<ShellState>().set_page(1);
         let stages = Rc::new(VecModel::from(vec![StageRow {
             dpi: 800,
+            dpi_y: 800,
             pos: view::dpi_to_slider(800),
+            slot_enabled: true,
+            color_r: 255,
+            color_g: 0,
+            color_b: 0,
         }]));
         let mg = win.global::<MouseState>();
         mg.set_ready(true);
@@ -1494,7 +1729,12 @@ mod tests {
                 i as usize,
                 StageRow {
                     dpi: rounded as i32,
+                    dpi_y: rounded as i32,
                     pos: view::dpi_to_slider(rounded),
+                    slot_enabled: true,
+                    color_r: 255,
+                    color_g: 0,
+                    color_b: 0,
                 },
             );
         });
@@ -1504,7 +1744,7 @@ mod tests {
 
         // DPI SpinBox'a odaklanana kadar Tab ile ilerle (draft callback tetiklenince kutudayız).
         let mut found_spin = false;
-        for _ in 0..20 {
+        for _ in 0..24 {
             press_key(&win, slint::platform::Key::Tab.into());
             drafts.borrow_mut().clear();
             press_key(&win, slint::platform::Key::Backspace.into());
@@ -2098,5 +2338,589 @@ mod tests {
         );
         render_frame(&mut buf_state);
         check_no_overflow("long-error", &buf_state);
+    }
+
+    #[test]
+    fn slint_locales_render_at_100_and_150_dpi_and_keep_drafts() {
+        use crate::config::{Config, Profile};
+        use crate::i18n::{with_locale, LanguagePref, Locale};
+
+        init_test_platform();
+        let win = AppWindow::new().unwrap();
+        let pipe = format!(r"\\.\pipe\apexpanel-i18n-test-{}", std::process::id());
+        let sh = Rc::new(Shell {
+            win: win.as_weak(),
+            bridge: bridge::Bridge::start(pipe, |_| {}),
+            state: RefCell::new(EditState::new(Config {
+                profiles: vec![Profile {
+                    name: "Varsayılan".into(),
+                    dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+                    active_stage: 2,
+                    ..Profile::default()
+                }],
+                ..Config::default()
+            })),
+            loaded: Cell::new(true),
+            loading: Cell::new(false),
+            saving: Cell::new(false),
+            awaiting_device: Cell::new(false),
+            save_gen: Cell::new(0),
+            loaded_revision: Cell::new(None),
+            background_running: Cell::new(true),
+            status_failed: Cell::new(false),
+            active_profile: RefCell::new("Varsayılan".into()),
+            pending: RefCell::new(HashMap::new()),
+            next_id: Cell::new(0),
+            debounce: slint::Timer::default(),
+            seen: RefCell::new(None),
+            inflight: RefCell::new(None),
+            apply: RefCell::new(view::Apply::Applied { hour: 14, minute: 30 }),
+            banner: RefCell::new((String::new(), false, false)),
+            hub_error: RefCell::new(None),
+            dismissed_hub: RefCell::new(None),
+            last_status: RefCell::new(Some(StatusData {
+                connected: true,
+                mouse_awake: true,
+                battery: Some(85),
+                active_profile: "Varsayılan".into(),
+                dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+                active_stage: 2,
+                via_receiver: Some(true),
+                ..StatusData::default()
+            })),
+            last_conn: RefCell::new(view::conn_view(&Err(ClientError::NoServer))),
+            pending_spin: RefCell::new(None),
+            pending_threshold: Cell::new(None),
+            screen: Default::default(),
+        });
+        sh.install(&win);
+        overview_page::install(&sh, &win);
+        mouse_page::install(&sh, &win);
+        keys_page::install(&sh, &win);
+        profiles_page::install(&sh, &win);
+        battery_page::install(&sh, &win);
+        about_page::install(&sh, &win);
+        win.show().unwrap();
+
+        let synced_status = StatusData {
+            connected: true,
+            mouse_awake: true,
+            battery: Some(85),
+            active_profile: "Varsayılan".into(),
+            dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+            active_stage: 2,
+            via_receiver: Some(true),
+            read_failed: false,
+            ..StatusData::default()
+        };
+        sh.handle_status(Ok(synced_status.clone()));
+
+        // Canlı dil geçişi SpinBox taslağını ve kirli (dirty) durumu bozmamalı.
+        sh.set_spin_draft(
+            model::SpinTarget::MouseStage {
+                profile: "Varsayılan".into(),
+                index: 2,
+            },
+            "1650",
+            50,
+            42000,
+        );
+        sh.select_language(LanguagePref::ZhCn);
+        assert!(sh.pending_spin.borrow().is_some());
+        assert_eq!(sh.state.borrow().cfg.language, LanguagePref::ZhCn);
+
+        // autostart kapatılıp açıldığında autostart_silent tercihi korunmalı.
+        sh.state.borrow_mut().set_autostart_silent(false);
+        sh.state.borrow_mut().set_autostart(false);
+        assert!(!sh.state.borrow().cfg.autostart_silent);
+        sh.state.borrow_mut().set_autostart(true);
+        assert!(!sh.state.borrow().cfg.autostart_silent);
+        sh.state.borrow_mut().set_autostart_silent(true);
+
+        let out_dir = std::env::var_os("APEXPANEL_RENDER_OUT").map(std::path::PathBuf::from);
+        if let Some(dir) = &out_dir {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let mut locale_hashes = Vec::new();
+        for (tag, loc) in [("en", Locale::En), ("zh_CN", Locale::ZhCn), ("tr", Locale::Tr)] {
+            with_locale(loc, || {
+                sh.apply_locale(loc);
+                assert!(slint::select_bundled_translation(loc.slint_code()).is_ok());
+                sh.handle_status(Ok(synced_status.clone()));
+                sh.set_apply(view::Apply::Applied {
+                    hour: 14,
+                    minute: 30,
+                });
+                sh.refresh_all();
+
+                let expected_def = match loc {
+                    Locale::En => "Default",
+                    Locale::ZhCn => "默认",
+                    Locale::Tr => "Varsayılan",
+                };
+                {
+                    use slint::Model;
+                    assert_eq!(
+                        win.global::<MouseState>()
+                            .get_profile_names()
+                            .row_data(0)
+                            .unwrap()
+                            .as_str(),
+                        expected_def,
+                        "built-in default profile must localize in UI while preserving underlying storage"
+                    );
+                }
+                assert_eq!(sh.state.borrow().cfg.profiles[0].name, "Varsayılan");
+
+                for (scale_tag, scale) in [("100pct", 1.0f32), ("150pct", 1.5f32)] {
+                    let pw = (1046.0 * scale).round() as u32;
+                    let ph = (552.0 * scale).round() as u32;
+                    TEST_WIN.with(|w| {
+                        if let Some(sw) = w.borrow().as_ref() {
+                            sw.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+                                scale_factor: scale,
+                            });
+                            sw.set_size(slint::PhysicalSize::new(pw, ph));
+                        }
+                    });
+                    for (page_idx, page_name) in [
+                        (0, "overview"),
+                        (1, "mouse"),
+                        (2, "keys"),
+                        (3, "profiles"),
+                        (4, "screen"),
+                        (6, "application"),
+                    ] {
+                        win.global::<ShellState>().set_page(page_idx);
+                        let img = super::test_platform::render_rgba(pw, ph);
+                        assert_eq!((img.width(), img.height()), (pw, ph));
+                        if page_idx == 1 && scale_tag == "100pct" {
+                            locale_hashes.push(img.as_raw().clone());
+                        }
+                        if let Some(dir) = &out_dir {
+                            img.save(dir.join(format!("{tag}_{scale_tag}_{page_name}.png")))
+                                .unwrap();
+                            if page_idx == 6 {
+                                sh.state.borrow_mut().set_autostart_silent(false);
+                                sh.refresh_all();
+                                let non_silent = super::test_platform::render_rgba(pw, ph);
+                                non_silent
+                                    .save(dir.join(format!(
+                                        "{tag}_{scale_tag}_application_nonsilent.png"
+                                    )))
+                                    .unwrap();
+                                sh.state.borrow_mut().set_autostart(false);
+                                sh.refresh_all();
+                                let autostart_off = super::test_platform::render_rgba(pw, ph);
+                                autostart_off
+                                    .save(dir.join(format!(
+                                        "{tag}_{scale_tag}_application_autostart_off.png"
+                                    )))
+                                    .unwrap();
+                                sh.state.borrow_mut().set_autostart(true);
+                                sh.state.borrow_mut().set_autostart_silent(true);
+                                sh.refresh_all();
+                            }
+                        }
+                    }
+
+                    // Dock-only + zero-profile fixture: stand connected, mouse asleep, profiles = [].
+                    if let Some(dir) = &out_dir {
+                        let saved_edit = sh.state.borrow().clone();
+                        *sh.state.borrow_mut() = EditState::new(Config {
+                            language: saved_edit.cfg.language,
+                            ..Config::default()
+                        });
+                        sh.handle_status(Ok(StatusData {
+                            connected: true,
+                            mouse_awake: false,
+                            via_receiver: Some(true),
+                            ..StatusData::default()
+                        }));
+                        sh.set_apply(view::Apply::Idle);
+                        sh.refresh_all();
+                        for (idx, suffix) in [
+                            (1, "mouse_dock_only_empty"),
+                            (4, "screen_dock_only_empty"),
+                        ] {
+                            win.global::<ShellState>().set_page(idx);
+                            let img = super::test_platform::render_rgba(pw, ph);
+                            img.save(dir.join(format!("{tag}_{scale_tag}_{suffix}.png")))
+                                .unwrap();
+                        }
+                        *sh.state.borrow_mut() = saved_edit;
+                        sh.handle_status(Ok(synced_status.clone()));
+                        sh.set_apply(view::Apply::Applied {
+                            hour: 14,
+                            minute: 30,
+                        });
+                        sh.refresh_all();
+                    }
+                }
+            });
+        }
+        // Üç dilin çizdiği pikseller birbirinden farklı olmalı (gerçekten çevrildi).
+        assert_ne!(locale_hashes[0], locale_hashes[1], "en vs zh_CN aynı çizildi");
+        assert_ne!(locale_hashes[0], locale_hashes[2], "en vs tr aynı çizildi");
+        assert_ne!(locale_hashes[1], locale_hashes[2], "zh_CN vs tr aynı çizildi");
+
+        // Varsayılan test durumunu Türkçe'ye geri al.
+        crate::i18n::set_global_locale(Locale::Tr);
+        let _ = slint::select_bundled_translation("tr");
+        TEST_WIN.with(|w| {
+            if let Some(sw) = w.borrow().as_ref() {
+                sw.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+                    scale_factor: 1.0,
+                });
+                sw.set_size(slint::PhysicalSize::new(960, 640));
+            }
+        });
+    }
+
+    #[test]
+    fn neon_p2_2_and_p2_3_overview_thresholds_zero_dpi_preview_and_initial_read_mouse() {
+        use crate::config::{Config, Profile};
+        use crate::i18n::{with_locale, LanguagePref, Locale};
+        use crate::ipc::{PipeResponse, StatusData};
+
+        init_test_platform();
+        let win = AppWindow::new().unwrap();
+        let pipe_name = format!(r"\\.\pipe\apexpanel-neon-p23-{}", std::process::id());
+
+        let sh = Rc::new(Shell {
+            win: win.as_weak(),
+            bridge: bridge::Bridge::start(pipe_name, |_| {}),
+            state: RefCell::new(model::EditState::new(Config::default())),
+            loaded: Cell::new(true),
+            loading: Cell::new(false),
+            saving: Cell::new(false),
+            awaiting_device: Cell::new(false),
+            save_gen: Cell::new(0),
+            loaded_revision: Cell::new(None),
+            background_running: Cell::new(true),
+            status_failed: Cell::new(false),
+            active_profile: RefCell::new(String::new()),
+            next_id: Cell::new(1),
+            pending: RefCell::new(HashMap::new()),
+            debounce: slint::Timer::default(),
+            seen: RefCell::new(None),
+            inflight: RefCell::new(None),
+            apply: RefCell::new(view::Apply::Idle),
+            banner: RefCell::new((String::new(), false, false)),
+            hub_error: RefCell::new(None),
+            dismissed_hub: RefCell::new(None),
+            last_status: RefCell::new(None),
+            last_conn: RefCell::new(view::conn_view(&Err(ClientError::NoServer))),
+            pending_spin: RefCell::new(None),
+            pending_threshold: Cell::new(None),
+            screen: Default::default(),
+        });
+        sh.install(&win);
+        overview_page::install(&sh, &win);
+        mouse_page::install(&sh, &win);
+        screen_page::install(&sh, &win);
+
+        // P2-2: Overview battery alert text reflects custom thresholds and disabled state across locales.
+        sh.state.borrow_mut().cfg.battery.thresholds = vec![35, 15, 5];
+        with_locale(Locale::En, || {
+            sh.refresh_all();
+            assert_eq!(
+                win.global::<OverviewState>().get_battery_alert_text().as_str(),
+                "Alerts at 35%, 15%, and 5%."
+            );
+        });
+        sh.state.borrow_mut().set_battery_notify(false);
+        with_locale(Locale::ZhCn, || {
+            sh.refresh_all();
+            assert_eq!(
+                win.global::<OverviewState>().get_battery_alert_text().as_str(),
+                "低电量提醒已关闭。"
+            );
+        });
+
+        // P2-3a: Disabled 0-DPI slot in StatusData never overwrites live screen preview DPI.
+        sh.handle_status(Ok(StatusData {
+            connected: true,
+            mouse_awake: true,
+            dpi_stages: vec![0, 1600],
+            active_stage: 1,
+            via_receiver: Some(true),
+            ..StatusData::default()
+        }));
+        sh.handle_status(Ok(StatusData {
+            connected: true,
+            mouse_awake: true,
+            dpi_stages: vec![0, 1600],
+            active_stage: 0,
+            via_receiver: Some(true),
+            ..StatusData::default()
+        }));
+
+        let deliver_mouse_reply = |sh: &Rc<Shell>| {
+            let id = *sh.pending.borrow().keys().max().expect("pending ReadMouse callback");
+            let cb = sh.pending.borrow_mut().remove(&id).unwrap();
+            cb(
+                sh,
+                Ok(PipeResponse::from_data(Ok(Profile {
+                    name: "Varsayılan".into(),
+                    dpi_stages: vec![0, 800, 1200, 0, 0, 0, 0, 0],
+                    active_stage: 2,
+                    report_rate_hz: 4000,
+                    ..Profile::default()
+                }))),
+            );
+        };
+
+        // P2-3b: Initial ReadMouse on empty profiles succeeds despite unrelated local dirty edits
+        // (language/autostart) AND preserves non-mouse SpinBox draft (SwitchDelay) typed while in flight.
+        *sh.state.borrow_mut() = model::EditState::new(Config::default());
+        win.global::<MouseState>().invoke_read_clicked();
+        sh.set_spin_draft(model::SpinTarget::SwitchDelay, "1500", 300, 10000);
+        sh.state.borrow_mut().set_language(LanguagePref::En);
+        sh.state.borrow_mut().set_autostart(false);
+        assert!(sh.state.borrow().dirty);
+        deliver_mouse_reply(&sh);
+        assert_eq!(
+            sh.state.borrow().cfg.profiles.len(),
+            1,
+            "initial ReadMouse must succeed even when unrelated local settings are dirty"
+        );
+        assert!(
+            sh.pending_spin.borrow().is_some(),
+            "initial ReadMouse must not wipe unrelated SwitchDelay SpinBox draft"
+        );
+
+        // P2-3c: If user creates a profile while initial ReadMouse was in flight, stale reply is discarded.
+        *sh.state.borrow_mut() = model::EditState::new(Config::default());
+        win.global::<MouseState>().invoke_read_clicked();
+        sh.state.borrow_mut().create_profile("Oyun", None).unwrap();
+        deliver_mouse_reply(&sh);
+        assert_eq!(sh.state.borrow().cfg.profiles.len(), 1);
+        assert_eq!(sh.state.borrow().cfg.profiles[0].name, "Oyun");
+        assert_eq!(
+            sh.state.borrow().cfg.profiles[0].report_rate_hz, 1000,
+            "stale initial ReadMouse reply must not overwrite newly created Oyun profile"
+        );
+    }
+
+    #[test]
+    fn neon_fork_p0_2_stage_toggle_slint_pointer_keyboard_last_stage_reread_and_profile_switch() {
+        use crate::config::{Config, Profile};
+        use slint::platform::{PointerEventButton, WindowEvent};
+
+        init_test_platform();
+        let win = AppWindow::new().unwrap();
+        let pipe = format!(r"\\.\pipe\apexpanel-neon-p02-{}", std::process::id());
+        let sh = Rc::new(Shell {
+            win: win.as_weak(),
+            bridge: bridge::Bridge::start(pipe, |_| {}),
+            state: RefCell::new(model::EditState::new(Config {
+                profiles: vec![
+                    Profile {
+                        name: "Varsayılan".into(),
+                        dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+                        active_stage: 2,
+                        ..Profile::default()
+                    },
+                    Profile {
+                        name: "Oyun".into(),
+                        dpi_stages: vec![0, 1200, 1600, 0, 0, 0, 0, 0],
+                        active_stage: 1,
+                        ..Profile::default()
+                    },
+                ],
+                ..Config::default()
+            })),
+            loaded: Cell::new(true),
+            loading: Cell::new(false),
+            saving: Cell::new(false),
+            awaiting_device: Cell::new(false),
+            save_gen: Cell::new(0),
+            loaded_revision: Cell::new(None),
+            background_running: Cell::new(true),
+            status_failed: Cell::new(false),
+            active_profile: RefCell::new("Varsayılan".into()),
+            pending: RefCell::new(HashMap::new()),
+            next_id: Cell::new(1),
+            debounce: slint::Timer::default(),
+            seen: RefCell::new(None),
+            inflight: RefCell::new(None),
+            apply: RefCell::new(view::Apply::Idle),
+            banner: RefCell::new((String::new(), false, false)),
+            hub_error: RefCell::new(None),
+            dismissed_hub: RefCell::new(None),
+            last_status: RefCell::new(None),
+            last_conn: RefCell::new(view::conn_view(&Err(ClientError::NoServer))),
+            pending_spin: RefCell::new(None),
+            pending_threshold: Cell::new(None),
+            screen: Default::default(),
+        });
+        sh.install(&win);
+        overview_page::install(&sh, &win);
+        mouse_page::install(&sh, &win);
+        keys_page::install(&sh, &win);
+        profiles_page::install(&sh, &win);
+        battery_page::install(&sh, &win);
+        about_page::install(&sh, &win);
+        win.show().unwrap();
+        TEST_WIN.with(|w| {
+            if let Some(sw) = w.borrow().as_ref() {
+                sw.set_size(slint::PhysicalSize::new(1046, 552));
+            }
+        });
+        win.global::<ShellState>().set_page(1);
+        sh.refresh_all();
+
+        // Find vertical bands of checked toggle tracks (both active Theme.accent and locked last-stage
+        // Theme.accent.with-alpha(0.4) have R - B > 35, whereas unchecked Theme.track is neutral R - B < 20).
+        let find_checked_toggle_bands = || -> Vec<(f32, f32)> {
+            let img = super::test_platform::render_rgba(1046, 552);
+            let mut bands = Vec::new();
+            let mut in_band: Option<(u32, u32, u32, u32)> = None;
+            for y in 180..520 {
+                let mut row_xs = Vec::new();
+                for x in 920..1015 {
+                    let p = img.get_pixel(x, y).0;
+                    if p[0].saturating_sub(p[2]) > 35 && p[0] > 175 {
+                        row_xs.push(x);
+                    }
+                }
+                if row_xs.len() >= 15 {
+                    let x0 = *row_xs.first().unwrap();
+                    let x1 = *row_xs.last().unwrap();
+                    in_band = match in_band {
+                        Some((bx0, bx1, by0, _)) => Some((bx0.min(x0), bx1.max(x1), by0, y)),
+                        None => Some((x0, x1, y, y)),
+                    };
+                } else if let Some((bx0, bx1, by0, by1)) = in_band.take() {
+                    if by1 - by0 >= 10 {
+                        bands.push((((bx0 + bx1) as f32) / 2.0, ((by0 + by1) as f32) / 2.0));
+                    }
+                }
+            }
+            bands
+        };
+
+        let click_at = |x: f32, y: f32| {
+            let pos = slint::LogicalPosition::new(x, y);
+            TEST_WIN.with(|w| {
+                if let Some(sw) = w.borrow().as_ref() {
+                    sw.dispatch_event(WindowEvent::PointerMoved { position: pos });
+                    sw.dispatch_event(WindowEvent::PointerPressed {
+                        position: pos,
+                        button: PointerEventButton::Left,
+                    });
+                    sw.dispatch_event(WindowEvent::PointerReleased {
+                        position: pos,
+                        button: PointerEventButton::Left,
+                    });
+                }
+            });
+        };
+
+        let send_slint_key = |key: slint::SharedString| {
+            win.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+            win.window()
+                .dispatch_event(WindowEvent::KeyReleased { text: key });
+            let _ = super::test_platform::render_rgba(1046, 552);
+        };
+
+        // Initially Stage 2 (800) and Stage 3 (1000) are enabled -> 2 checked stage toggles.
+        let initial_bands = find_checked_toggle_bands();
+        assert_eq!(initial_bands.len(), 2, "expected 2 enabled stage toggles: {initial_bands:?}");
+        let (s2_x, s2_y) = initial_bands[0];
+        let (s3_x, s3_y) = initial_bands[1];
+        let row_step_y = s3_y - s2_y;
+        let s1_y = (s2_y - row_step_y).max(185.0) as u32;
+
+        // 1. Click Stage 2 toggle -> Stage 2 disables (0), leaving Stage 3 checked (locked last stage).
+        click_at(s2_x, s2_y);
+        assert_eq!(sh.state.borrow().cfg.profiles[0].dpi_stages[1], 0);
+        assert_eq!(find_checked_toggle_bands().len(), 1);
+
+        // 2. Switch to profile "Oyun" where Stage 2 IS enabled (1200): Stage 2 toggle MUST visually turn ON!
+        sh.select_profile(1);
+        assert_eq!(sh.state.borrow().selected, "Oyun");
+        assert_eq!(
+            find_checked_toggle_bands().len(),
+            2,
+            "switching to Oyun must visually show Stage 2 toggle as ON (binding must not break)"
+        );
+
+        // 3. Switch back to "Varsayılan" (Stage 2 OFF -> 1 checked band), then second click on Stage 2 re-enables it!
+        sh.select_profile(0);
+        assert_eq!(find_checked_toggle_bands().len(), 1);
+        click_at(s2_x, s2_y);
+        assert!(sh.state.borrow().cfg.profiles[0].dpi_stages[1] >= 800);
+        assert_eq!(find_checked_toggle_bands().len(), 2);
+
+        // 4. Keyboard Tab traversal reaches Stage 1's ControlledToggle (detected via FocusRing dark border
+        // around Stage 1's toggle), then Space enables Stage 1 and Return disables it back to 0!
+        let has_stage1_focus_ring = || -> bool {
+            let img = super::test_platform::render_rgba(1046, 552);
+            let mut dark = 0usize;
+            for y in s1_y.saturating_sub(14)..=(s1_y + 14).min(551) {
+                for x in (s2_x as u32).saturating_sub(24)..=((s2_x as u32) + 24).min(1045) {
+                    let p = img.get_pixel(x, y).0;
+                    if p[0] < 60 && p[1] < 60 && p[2] < 60 {
+                        dark += 1;
+                    }
+                }
+            }
+            dark >= 25
+        };
+        let mut focused_stage1 = false;
+        for _ in 0..30 {
+            send_slint_key(slint::platform::Key::Tab.into());
+            if has_stage1_focus_ring() {
+                focused_stage1 = true;
+                break;
+            }
+        }
+        assert!(
+            focused_stage1,
+            "Stage 1 ControlledToggle must be reachable via Key::Tab with visible FocusRing"
+        );
+        send_slint_key(" ".into());
+        assert!(
+            sh.state.borrow().cfg.profiles[0].dpi_stages[0] >= 800,
+            "Space on focused Stage 1 ControlledToggle must enable Stage 1"
+        );
+        assert_eq!(find_checked_toggle_bands().len(), 3);
+        send_slint_key(slint::platform::Key::Return.into());
+        assert_eq!(
+            sh.state.borrow().cfg.profiles[0].dpi_stages[0], 0,
+            "Return on focused Stage 1 ControlledToggle must disable Stage 1 back to 0"
+        );
+        assert_eq!(find_checked_toggle_bands().len(), 2);
+
+        // 5. Disable Stage 2 again, then attempt to disable Stage 3 (the LAST enabled stage):
+        // blocked -> model keeps Stage 3 enabled AND visual toggle remains checked!
+        click_at(s2_x, s2_y);
+        assert_eq!(find_checked_toggle_bands().len(), 1);
+        click_at(s3_x, s3_y);
+        assert_eq!(sh.state.borrow().cfg.profiles[0].dpi_stages[2], 1000);
+        assert_eq!(find_checked_toggle_bands().len(), 1);
+
+        // 6. Re-read from mouse updating Stage 2 back to 800 updates visual toggle immediately.
+        win.global::<MouseState>().invoke_read_clicked();
+        let req_id = *sh.pending.borrow().keys().max().unwrap();
+        let cb = sh.pending.borrow_mut().remove(&req_id).unwrap();
+        cb(
+            &sh,
+            Ok(PipeResponse::from_data(Ok(Profile {
+                name: "Varsayılan".into(),
+                dpi_stages: vec![0, 800, 1000, 0, 0, 0, 0, 0],
+                active_stage: 2,
+                ..Profile::default()
+            }))),
+        );
+        assert_eq!(
+            find_checked_toggle_bands().len(),
+            2,
+            "ReadMouse must visually update Stage 2 toggle back to ON"
+        );
     }
 }

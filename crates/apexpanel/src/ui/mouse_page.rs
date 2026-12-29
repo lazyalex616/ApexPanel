@@ -4,7 +4,7 @@
 use super::{model, view, AppWindow, MouseState, Shell, StageRow};
 use crate::config::{Profile, SLEEP_MAX_S};
 use crate::ipc::PipeRequest;
-use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, VecModel};
 use std::rc::Rc;
 
 /// Açılır listedeki tarama hızları (sıra, `rate-index`).
@@ -43,35 +43,53 @@ pub(super) fn change_named(sh: &Shell, name: &str, f: impl FnOnce(&mut Profile))
 /// `read_mouse` cevabını (profil JSON'u) seçili profile işler; ad ve tuş atamalarına dokunmaz.
 fn fill_from_mouse(p: &mut Profile, m: Profile) {
     p.dpi_stages = m.dpi_stages;
+    p.xy_dpi = m.xy_dpi;
+    p.dpi_stages_y = m.dpi_stages_y;
+    p.stage_colors = m.stage_colors;
+    p.stage_color_mask = m.stage_color_mask;
     p.active_stage = m.active_stage;
     p.report_rate_hz = m.report_rate_hz;
     p.debounce_ms = m.debounce_ms;
     p.lift_cutoff = m.lift_cutoff;
     p.angle_snap = m.angle_snap;
     p.sleep_s = m.sleep_s;
+    p.x_sensitivity = m.x_sensitivity;
+    p.y_sensitivity = m.y_sensitivity;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MouseSnapshot {
     dpi_stages: Vec<u32>,
+    xy_dpi: Option<bool>,
+    dpi_stages_y: Vec<u32>,
+    stage_colors: Vec<[u8; 3]>,
+    stage_color_mask: Option<u8>,
     active_stage: u8,
     report_rate_hz: u32,
     debounce_ms: u8,
     lift_cutoff: u8,
     angle_snap: bool,
     sleep_s: Option<u16>,
+    x_sensitivity: Option<u8>,
+    y_sensitivity: Option<u8>,
 }
 
 impl MouseSnapshot {
     fn from_profile(p: &Profile) -> Self {
         Self {
             dpi_stages: p.dpi_stages.clone(),
+            xy_dpi: p.xy_dpi,
+            dpi_stages_y: p.dpi_stages_y.clone(),
+            stage_colors: p.stage_colors.clone(),
+            stage_color_mask: p.stage_color_mask,
             active_stage: p.active_stage,
             report_rate_hz: p.report_rate_hz,
             debounce_ms: p.debounce_ms,
             lift_cutoff: p.lift_cutoff,
             angle_snap: p.angle_snap,
             sleep_s: p.sleep_s,
+            x_sensitivity: p.x_sensitivity,
+            y_sensitivity: p.y_sensitivity,
         }
     }
 }
@@ -88,7 +106,10 @@ fn mouse_spin_draft_matches(pending: Option<&model::PendingSpin>, target: &str) 
         pending.map(|p| &p.target),
         Some(
             model::SpinTarget::MouseStage { profile, .. }
+                | model::SpinTarget::MouseStageY { profile, .. }
                 | model::SpinTarget::MouseSleep { profile }
+                | model::SpinTarget::MouseSensX { profile }
+                | model::SpinTarget::MouseSensY { profile }
         ) if profile == target
     )
 }
@@ -148,9 +169,10 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
     });
     let s = sh.clone();
     g.on_stage_activated(move |i| {
+        let idx = i.max(0) as usize;
         change(&s, |p| {
-            if (i.max(0) as usize) < p.dpi_stages.len() {
-                p.active_stage = i as u8;
+            if p.dpi_stages.get(idx).copied().unwrap_or(0) != 0 {
+                p.active_stage = idx as u8;
             }
         });
     });
@@ -159,17 +181,6 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
         s.commit_pending_spin();
         let mut err = None;
         change(&s, |p| err = model::add_stage(p).err());
-        if let Some(e) = err {
-            s.info(e, true);
-        }
-    });
-    let s = sh.clone();
-    g.on_stage_removed(move |i| {
-        s.commit_pending_spin();
-        let mut err = None;
-        change(&s, |p| {
-            err = model::remove_stage(p, i.max(0) as usize).err()
-        });
         if let Some(e) = err {
             s.info(e, true);
         }
@@ -221,6 +232,103 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
         s.clear_spin_if(&model::SpinTarget::MouseSleep { profile });
         change(&s, |p| p.sleep_s = None);
     });
+    let s = sh.clone();
+    g.on_xy_dpi_toggled(move |on| {
+        s.commit_pending_spin();
+        change(&s, |p| model::set_xy_dpi(p, on));
+    });
+    let s = sh.clone();
+    g.on_stage_y_changed(move |i, v| {
+        let idx = i.max(0) as usize;
+        let profile = s.state.borrow().selected.clone();
+        s.clear_spin_if(&model::SpinTarget::MouseStageY {
+            profile,
+            index: idx,
+        });
+        change(&s, |p| model::set_stage_y(p, idx, v.max(0) as u32));
+    });
+    let s = sh.clone();
+    g.on_stage_y_draft(move |i, text| {
+        let profile = s.state.borrow().selected.clone();
+        s.set_spin_draft(
+            model::SpinTarget::MouseStageY {
+                profile,
+                index: i.max(0) as usize,
+            },
+            text.as_str(),
+            model::DPI_MIN as i32,
+            model::DPI_MAX as i32,
+        );
+    });
+    let s = sh.clone();
+    g.on_stage_slot_toggled(move |i, on| {
+        s.commit_pending_spin();
+        let idx = i.max(0) as usize;
+        let mut err = None;
+        change(&s, |p| err = model::toggle_stage_slot(p, idx, on).err());
+        if let Some(e) = err {
+            s.info(e, true);
+        }
+    });
+    let s = sh.clone();
+    g.on_stage_color_picked(move |i, r, g, b| {
+        let idx = i.max(0) as usize;
+        let rgb = [r, g, b].map(|c| c.clamp(0, 255) as u8);
+        change(&s, |p| model::set_stage_color(p, idx, rgb));
+    });
+    let s = sh.clone();
+    g.on_sens_toggled(move |on| {
+        s.commit_pending_spin();
+        change(&s, |p| {
+            if on {
+                let x = p.x_sensitivity.unwrap_or(100).clamp(1, 200);
+                let y = p.y_sensitivity.unwrap_or(100).clamp(1, 200);
+                p.x_sensitivity = Some(x);
+                p.y_sensitivity = Some(y);
+            } else {
+                p.x_sensitivity = None;
+                p.y_sensitivity = None;
+            }
+        });
+    });
+    let s = sh.clone();
+    g.on_sens_x_changed(move |v| {
+        let profile = s.state.borrow().selected.clone();
+        s.clear_spin_if(&model::SpinTarget::MouseSensX { profile });
+        let (lo, hi) = model::SENSITIVITY_RANGE;
+        change(&s, |p| {
+            let clamped = v.clamp(lo, hi) as u8;
+            p.x_sensitivity = Some(clamped);
+            if p.y_sensitivity.is_none() {
+                p.y_sensitivity = Some(100);
+            }
+        });
+    });
+    let s = sh.clone();
+    g.on_sens_x_draft(move |text| {
+        let profile = s.state.borrow().selected.clone();
+        let (lo, hi) = model::SENSITIVITY_RANGE;
+        s.set_spin_draft(model::SpinTarget::MouseSensX { profile }, text.as_str(), lo, hi);
+    });
+    let s = sh.clone();
+    g.on_sens_y_changed(move |v| {
+        let profile = s.state.borrow().selected.clone();
+        s.clear_spin_if(&model::SpinTarget::MouseSensY { profile });
+        let (lo, hi) = model::SENSITIVITY_RANGE;
+        change(&s, |p| {
+            let clamped = v.clamp(lo, hi) as u8;
+            p.y_sensitivity = Some(clamped);
+            if p.x_sensitivity.is_none() {
+                p.x_sensitivity = Some(100);
+            }
+        });
+    });
+    let s = sh.clone();
+    g.on_sens_y_draft(move |text| {
+        let profile = s.state.borrow().selected.clone();
+        let (lo, hi) = model::SENSITIVITY_RANGE;
+        s.set_spin_draft(model::SpinTarget::MouseSensY { profile }, text.as_str(), lo, hi);
+    });
 
     let s = sh.clone();
     g.on_read_clicked(move || {
@@ -229,14 +337,16 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
             return;
         }
         s.commit_pending_spin();
-        // Okuma sürerken seçim ya da fare ayarları değişebilir: istek anındaki profil ve fare alanlarını sakla.
-        let (target, original) = {
+        // Okuma sürerken seçim ya da fare ayarları değişebilir: istek anındaki profil ve fare alanlarını sakla;
+        // hiç profil yokken başlatıldıysa yeni yerel varsayılan profil oluşturulur.
+        let (target, original, started_empty) = {
             let st = s.state.borrow();
+            let started_empty = st.cfg.profiles.is_empty();
             let target = st.selected.clone();
             let original = st.cfg.profile(&target).map(MouseSnapshot::from_profile);
-            (target, original)
+            (target, original, started_empty)
         };
-        if original.is_none() {
+        if !started_empty && original.is_none() {
             return;
         }
         win.global::<MouseState>().set_reading(true);
@@ -245,9 +355,46 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
                 win.global::<MouseState>().set_reading(false);
             }
             match Shell::ok_data(res).and_then(|d| {
-                serde_json::from_value::<Profile>(d).map_err(|e| format!("Beklenmeyen cevap: {e}"))
+                serde_json::from_value::<Profile>(d).map_err(|e| match crate::i18n::locale() {
+                    crate::i18n::Locale::En => format!("Unexpected response: {e}"),
+                    crate::i18n::Locale::ZhCn => format!("响应格式异常：{e}"),
+                    crate::i18n::Locale::Tr => format!("Beklenmeyen cevap: {e}"),
+                })
             }) {
                 Ok(m) => {
+                    let ok_msg = crate::i18n::pick(
+                        "Mouse settings read.",
+                        "已读取鼠标设置。",
+                        "Fare ayarları okundu.",
+                    );
+                    if started_empty {
+                        if sh.state.borrow().cfg.profiles.is_empty() {
+                            sh.state.borrow_mut().import_first_profile(m);
+                            sh.refresh_all();
+                            sh.info(ok_msg, false);
+                        } else {
+                            sh.info(
+                                crate::i18n::pick(
+                                    "Read settings discarded: profiles changed in the meantime.",
+                                    "未应用读取结果：配置列表在此期间已变化。",
+                                    "Okunan ayarlar uygulanmadı: bu sırada profiller değişti.",
+                                ),
+                                true,
+                            );
+                        }
+                        return;
+                    }
+                    let missing_msg = || match crate::i18n::locale() {
+                        crate::i18n::Locale::En => {
+                            format!("Read settings discarded: profile \"{target}\" no longer exists.")
+                        }
+                        crate::i18n::Locale::ZhCn => {
+                            format!("未应用读取结果：配置“{target}”已不存在。")
+                        }
+                        crate::i18n::Locale::Tr => {
+                            format!("Okunan ayarlar uygulanmadı: \"{target}\" profili artık yok.")
+                        }
+                    };
                     let current = sh
                         .state
                         .borrow()
@@ -258,21 +405,22 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
                         mouse_spin_draft_matches(sh.pending_spin.borrow().as_ref(), &target);
                     match read_guard(original.as_ref(), current.as_ref(), has_draft) {
                         ReadGuard::Missing => {
-                            sh.info(
-                                format!(
-                                    "Okunan ayarlar uygulanmadı: \"{target}\" profili artık yok."
-                                ),
-                                true,
-                            );
+                            sh.info(missing_msg(), true);
                             return;
                         }
                         ReadGuard::Changed => {
-                            sh.info(
-                                format!(
+                            let msg = match crate::i18n::locale() {
+                                crate::i18n::Locale::En => format!(
+                                    "Read settings discarded: settings for profile \"{target}\" changed in the meantime."
+                                ),
+                                crate::i18n::Locale::ZhCn => format!(
+                                    "未应用读取结果：配置“{target}”的参数在此期间已修改。"
+                                ),
+                                crate::i18n::Locale::Tr => format!(
                                     "Okunan ayarlar uygulanmadı: \"{target}\" profilinin ayarları bu sırada değişti."
                                 ),
-                                true,
-                            );
+                            };
+                            sh.info(msg, true);
                             return;
                         }
                         ReadGuard::Apply => {}
@@ -282,65 +430,95 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
                             .win
                             .upgrade()
                             .is_some_and(|w| w.global::<super::ShellState>().get_page() == 1);
-                    if on_mouse_target {
+                    if on_mouse_target
+                        && mouse_spin_draft_matches(sh.pending_spin.borrow().as_ref(), &target)
+                    {
                         sh.reset_spin_inputs();
                     }
                     if change_named(sh, &target, |p| fill_from_mouse(p, m)) {
-                        sh.info("Fare ayarları okundu.", false);
+                        sh.info(ok_msg, false);
                     } else {
-                        sh.info(
-                            format!("Okunan ayarlar uygulanmadı: \"{target}\" profili artık yok."),
-                            true,
-                        );
+                        sh.info(missing_msg(), true);
                     }
                 }
-                Err(e) => sh.info(format!("Fareden okunamadı: {e}"), true),
+                Err(e) => {
+                    let err_msg = match crate::i18n::locale() {
+                        crate::i18n::Locale::En => format!("Could not read from mouse: {e}"),
+                        crate::i18n::Locale::ZhCn => format!("无法从鼠标读取：{e}"),
+                        crate::i18n::Locale::Tr => format!("Fareden okunamadı: {e}"),
+                    };
+                    sh.info(err_msg, true);
+                }
             }
         });
     });
 }
 
 /// Durumu arayüze yazar (yalnızca değişen değerler dokunulur).
-pub fn refresh(win: &AppWindow, names: &[String], selected: &str, p: Option<&Profile>) {
+pub fn refresh(win: &AppWindow, loaded: bool, names: &[String], selected: &str, p: Option<&Profile>) {
     let g = win.global::<MouseState>();
+    g.set_loaded(loaded);
     g.set_ready(p.is_some());
-
-    let shared: Vec<SharedString> = names.iter().map(|n| n.as_str().into()).collect();
-    let current: Vec<SharedString> = g.get_profile_names().iter().collect();
-    if current != shared {
-        g.set_profile_names(ModelRc::new(VecModel::from(shared)));
-    }
-    g.set_profile_index(
-        names
-            .iter()
-            .position(|n| n == selected)
-            .map_or(-1, |i| i as i32),
+    super::sync_profile_list(
+        g.get_profile_names(),
+        |m| g.set_profile_names(m),
+        |i| g.set_profile_index(i),
+        names,
+        selected,
     );
 
     let default = Profile::default();
     let p = p.unwrap_or(&default);
     let stages: &[u32] = if names.is_empty() { &[] } else { &p.dpi_stages };
-
-    let rows = g.get_stages();
-    if let Some(vm) = rows.as_any().downcast_ref::<VecModel<StageRow>>() {
-        for (i, &d) in stages.iter().enumerate() {
-            let row = StageRow {
-                dpi: d as i32,
-                pos: view::dpi_to_slider(d),
-            };
-            if i >= vm.row_count() {
-                vm.push(row);
-            } else if vm.row_data(i).as_ref() != Some(&row) {
-                vm.set_row_data(i, row);
-            }
-        }
-        while vm.row_count() > stages.len() {
-            vm.remove(vm.row_count() - 1);
-        }
+    let enabled_n = apex_proto::enabled_stage_count(stages);
+    let xy_on = p.is_xy_dpi_independent();
+    let eff_y = xy_on.then(|| p.effective_stages_y()).flatten();
+    let col_mask = p.effective_color_mask();
+    g.set_xy_dpi(xy_on);
+    if g.get_color_stage() >= stages.len() as i32
+        || usize::try_from(g.get_color_stage())
+            .ok()
+            .and_then(|i| stages.get(i))
+            .copied()
+            .unwrap_or(0)
+            == 0
+    {
+        g.set_color_stage(-1);
     }
+
+    let stage_rows: Vec<StageRow> = stages
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| {
+            let shown_x = if d == 0 { 800 } else { d };
+            let shown_y = eff_y
+                .as_ref()
+                .and_then(|ys| ys.get(i).copied())
+                .filter(|&y| y != 0)
+                .unwrap_or(shown_x);
+            let rgb = if (col_mask & (1u8 << i)) != 0 {
+                p.stage_colors
+                    .get(i)
+                    .copied()
+                    .unwrap_or(apex_proto::DEFAULT_STAGE_COLORS[i])
+            } else {
+                apex_proto::DEFAULT_STAGE_COLORS[i]
+            };
+            StageRow {
+                dpi: shown_x as i32,
+                dpi_y: shown_y as i32,
+                pos: view::dpi_to_slider(shown_x),
+                slot_enabled: d != 0,
+                color_r: i32::from(rgb[0]),
+                color_g: i32::from(rgb[1]),
+                color_b: i32::from(rgb[2]),
+            }
+        })
+        .collect();
+    super::sync_model(g.get_stages(), &stage_rows);
     g.set_active_stage(i32::from(p.active_stage));
-    g.set_can_add_stage(stages.len() < crate::config::MAX_STAGES);
-    g.set_can_remove_stage(stages.len() > 1);
+    g.set_can_add_stage(enabled_n < crate::config::MAX_STAGES);
+    g.set_can_remove_stage(enabled_n > 1);
     g.set_rate_index(
         RATES
             .iter()
@@ -355,6 +533,10 @@ pub fn refresh(win: &AppWindow, names: &[String], selected: &str, p: Option<&Pro
     g.set_angle_snap(p.angle_snap);
     g.set_sleep_set(p.sleep_s.is_some());
     g.set_sleep_s(i32::from(p.sleep_s.unwrap_or(0)));
+    let sens_set = p.x_sensitivity.is_some() || p.y_sensitivity.is_some();
+    g.set_sens_set(sens_set);
+    g.set_sens_x(i32::from(p.x_sensitivity.unwrap_or(100)));
+    g.set_sens_y(i32::from(p.y_sensitivity.unwrap_or(100)));
 }
 
 #[cfg(test)]
@@ -373,6 +555,7 @@ mod tests {
             angle_snap: false,
             sleep_s: Some(300),
             keys: vec!["01 00 F0 00".into(); 6],
+            ..Profile::default()
         };
         let snap = MouseSnapshot::from_profile(&base);
         assert_eq!(read_guard(Some(&snap), Some(&snap), false), ReadGuard::Apply);
@@ -434,19 +617,29 @@ mod tests {
         let incoming = Profile {
             name: "Farklı".into(),
             dpi_stages: vec![400, 3200],
+            xy_dpi: Some(true),
+            dpi_stages_y: vec![0, 3600],
+            stage_colors: vec![[1, 2, 3], [4, 5, 6]],
+            stage_color_mask: None,
             active_stage: 0,
             report_rate_hz: 4000,
             debounce_ms: 2,
             lift_cutoff: 2,
             angle_snap: true,
             sleep_s: None,
+            x_sensitivity: Some(120),
+            y_sensitivity: Some(95),
             keys: vec!["FF FF FF FF".into(); 6],
         };
         fill_from_mouse(&mut target, incoming);
         assert_eq!(target.name, "Oyun");
         assert!(target.keys.is_empty());
         assert_eq!(target.dpi_stages, vec![400, 3200]);
+        assert_eq!(target.dpi_stages_y, vec![0, 3600]);
+        assert_eq!(target.stage_colors, vec![[1, 2, 3], [4, 5, 6]]);
         assert_eq!(target.report_rate_hz, 4000);
         assert_eq!(target.sleep_s, None);
+        assert_eq!(target.x_sensitivity, Some(120));
+        assert_eq!(target.y_sensitivity, Some(95));
     }
 }

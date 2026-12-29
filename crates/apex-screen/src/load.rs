@@ -63,30 +63,33 @@ fn check_dimensions(path: &Path, width: u32, height: u32) -> Result<(), String> 
     Ok(())
 }
 
+/// Piksel verisini çözmeden yalnızca başlıktan resmin boyutlarını okur ve sınırları denetler.
+pub fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    check_file(path)?;
+    let reader = ImageReader::open(path)
+        .map_err(|e| format!("Resim dosyası okunamadı '{}': {e}", path.display()))?;
+    let reader = reader.with_guessed_format().map_err(|e| {
+        format!(
+            "Resim dosyası bozuk veya desteklenmeyen biçimde: '{}': {e}",
+            path.display()
+        )
+    })?;
+    let (width, height) = reader.into_dimensions().map_err(|e| {
+        format!(
+            "Resim dosyası bozuk veya desteklenmeyen biçimde: '{}': {e}",
+            path.display()
+        )
+    })?;
+    check_dimensions(path, width, height)?;
+    Ok((width, height))
+}
+
 /// PNG/JPEG/GIF dosyasını RGBA olarak okur.
 ///
 /// Dosya boyutu ve kenar uzunlukları çözmeden önce denetlenir
 /// (dosya ≤ 20 MB, kenar ≤ 8192).
 pub fn load_image(path: &Path) -> Result<RgbaImage, String> {
-    check_file(path)?;
-    // Önce yalnızca başlığı okuyarak boyutları denetle.
-    let (width, height) = {
-        let reader = ImageReader::open(path)
-            .map_err(|e| format!("Resim dosyası okunamadı '{}': {e}", path.display()))?;
-        let reader = reader.with_guessed_format().map_err(|e| {
-            format!(
-                "Resim dosyası bozuk veya desteklenmeyen biçimde: '{}': {e}",
-                path.display()
-            )
-        })?;
-        reader.into_dimensions().map_err(|e| {
-            format!(
-                "Resim dosyası bozuk veya desteklenmeyen biçimde: '{}': {e}",
-                path.display()
-            )
-        })?
-    };
-    check_dimensions(path, width, height)?;
+    image_dimensions(path)?;
 
     let reader = ImageReader::open(path)
         .map_err(|e| format!("Resim dosyası okunamadı '{}': {e}", path.display()))?;
@@ -271,6 +274,25 @@ fn each_gif_frame(
     Ok(())
 }
 
+/// Tuvali önbellek kenarı (≤1024) içinde tutacak şekilde hazırlar: sığıyorsa kopyalamadan `None`,
+/// aşıyorsa küçültülmüş `RgbaImage` döndürür.
+fn prepare_gif_canvas(canvas: &[u8], w: u32, h: u32) -> Result<Option<RgbaImage>, String> {
+    if w.max(h) <= render::CACHE_EDGE {
+        return Ok(None);
+    }
+    let img = RgbaImage::from_raw(w, h, canvas.to_vec())
+        .ok_or_else(|| "GIF karesi okunamadı".to_string())?;
+    Ok(Some(render::shrink(img)))
+}
+
+fn canvas_to_cached_rgba(canvas: &[u8], w: u32, h: u32) -> Result<RgbaImage, String> {
+    match prepare_gif_canvas(canvas, w, h)? {
+        Some(img) => Ok(img),
+        None => RgbaImage::from_raw(w, h, canvas.to_vec())
+            .ok_or_else(|| "GIF karesi okunamadı".to_string()),
+    }
+}
+
 /// Bir kareyi önbellek boyutuna (≤1024) küçültüp 128×128 RGB'ye ölçekler.
 /// Tasarım arka planı da büyük resimleri aynı `shrink` ile küçülttüğünden ikisi
 /// aynı zoom/kaydırmada aynı pikseli verir.
@@ -283,21 +305,12 @@ fn scaled_frame(
     offset_x: i16,
     offset_y: i16,
 ) -> Result<Vec<u8>, String> {
-    if w.max(h) <= render::CACHE_EDGE {
-        return Ok(scale_to_screen(canvas, w, h, fit, zoom, offset_x, offset_y));
-    }
-    let img = RgbaImage::from_raw(w, h, canvas.to_vec())
-        .ok_or_else(|| "GIF karesi okunamadı".to_string())?;
-    let img = render::shrink(img);
-    Ok(scale_to_screen(
-        img.as_raw(),
-        img.width(),
-        img.height(),
-        fit,
-        zoom,
-        offset_x,
-        offset_y,
-    ))
+    let prepared = prepare_gif_canvas(canvas, w, h)?;
+    let (raw, sw, sh) = match prepared.as_ref() {
+        Some(img) => (img.as_raw().as_slice(), img.width(), img.height()),
+        None => (canvas, w, h),
+    };
+    Ok(scale_to_screen(raw, sw, sh, fit, zoom, offset_x, offset_y))
 }
 
 /// GIF dosyasını 128×128 RGB karelerine (ve gecikmelerine) çevirir; fit/zoom/kaydırma
@@ -323,9 +336,7 @@ pub fn load_gif(
 pub fn load_gif_first(path: &Path) -> Result<RgbaImage, String> {
     let mut first = None;
     each_gif_frame(path, Some(1), || false, |canvas, w, h, _| {
-        let img = RgbaImage::from_raw(w, h, canvas.to_vec())
-            .ok_or_else(|| "GIF karesi okunamadı".to_string())?;
-        first = Some(render::shrink(img));
+        first = Some(canvas_to_cached_rgba(canvas, w, h)?);
         Ok(())
     })?;
     first.ok_or_else(|| format!("GIF içinde kare bulunamadı: '{}'", path.display()))
@@ -372,14 +383,10 @@ pub fn analyze_gif(
     let mut bounds: Option<(u32, u32, u32, u32)> = None;
     let mut blank = false;
     each_gif_frame(path, None, cancelled, |canvas, w, h, delay_ms| {
-        let (sw, sh) = render::cached_dimensions(w, h);
-        let prepared = if (sw, sh) == (w, h) {
-            None
-        } else {
-            let img = RgbaImage::from_raw(w, h, canvas.to_vec())
-                .ok_or_else(|| "GIF karesi okunamadı".to_string())?;
-            Some(render::shrink(img))
-        };
+        let prepared = prepare_gif_canvas(canvas, w, h)?;
+        let (sw, sh) = prepared
+            .as_ref()
+            .map_or((w, h), |img| (img.width(), img.height()));
         {
             let raw = prepared.as_ref().map_or(canvas, |img| img.as_raw());
             match source_bounds(raw, sw, sh) {
@@ -967,6 +974,7 @@ mod tests {
                     color: [0, 0, 0],
                     image: Some(png.to_string_lossy().into_owned()),
                     fit,
+                    crisp: false,
                     zoom,
                     offset_x: ox,
                     offset_y: oy,

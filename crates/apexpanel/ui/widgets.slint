@@ -233,6 +233,72 @@ export component Toggle {
     if fs.has-focus && root.enabled: FocusRing { border-radius: root.th / 2; }
 }
 
+// Controlled switch: `checked` is a pure model input (`in property`), never mutated internally,
+// so one-way bindings inside list delegates (`StageItem`) remain permanently live across edits,
+// rejected toggles, `ReadMouse`, and profile switches.
+export component ControlledToggle {
+    in property <string> label;
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <int> tier: 0;
+    callback toggled(bool);
+
+    property <length> tw: root.tier >= 2 ? 50px : root.tier == 1 ? 46px : 40px;
+    property <length> th: root.tier >= 2 ? 28px : root.tier == 1 ? 26px : 22px;
+    property <length> knob: root.th - 6px;
+
+    width: root.tw;
+    min-height: root.th;
+    max-height: root.th;
+    forward-focus: fs;
+
+    accessible-role: switch;
+    accessible-enabled: root.enabled;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.request-flip(); }
+
+    function request-flip() {
+        if (root.enabled) {
+            root.toggled(!root.checked);
+        }
+    }
+
+    Rectangle {
+        border-radius: root.th / 2;
+        border-width: root.checked ? 0px : 1px;
+        border-color: Theme.line2;
+        background: !root.checked ? Theme.track
+            : root.enabled ? Theme.accent : Theme.accent.with-alpha(0.4);
+    }
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: (parent.height - self.height) / 2;
+        width: root.knob;
+        height: root.knob;
+        border-radius: root.knob / 2;
+        background: root.checked ? Theme.on-accent : root.enabled ? Theme.muted : Theme.muted.with-alpha(0.5);
+    }
+    TouchArea {
+        enabled: root.enabled;
+        clicked => { root.request-flip(); }
+    }
+    fs := FocusScope {
+        x: 0;
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.request-flip();
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus && root.enabled: FocusRing { border-radius: root.th / 2; }
+}
+
 export component Slider {
     in property <float> minimum: 0;
     in property <float> maximum: 100;
@@ -876,19 +942,19 @@ export component TextField {
             enabled: root.enabled;
             Menu {
                 MenuItem {
-                    title: "Kes";
+                    title: @tr("Cut");
                     activated => { input.cut(); }
                 }
                 MenuItem {
-                    title: "Kopyala";
+                    title: @tr("Copy");
                     activated => { input.copy(); }
                 }
                 MenuItem {
-                    title: "Yapıştır";
+                    title: @tr("Paste");
                     activated => { input.paste(); }
                 }
                 MenuItem {
-                    title: "Tümünü seç";
+                    title: @tr("Select All");
                     activated => { input.select-all(); }
                 }
             }

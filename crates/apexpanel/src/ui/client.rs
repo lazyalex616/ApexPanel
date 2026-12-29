@@ -18,11 +18,24 @@ pub enum ClientError {
 
 impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use crate::i18n::{locale, pick, Locale};
         match self {
-            ClientError::NoServer => write!(f, "Arka plan çalışmıyor"),
-            ClientError::Busy => write!(f, "Boru meşgul"),
-            ClientError::Io(e) => write!(f, "Bağlantı hatası: {e}"),
-            ClientError::Protocol(e) => write!(f, "Beklenmeyen cevap: {e}"),
+            ClientError::NoServer => write!(
+                f,
+                "{}",
+                pick("Background service is not running", "后台服务未运行", "Arka plan çalışmıyor")
+            ),
+            ClientError::Busy => write!(f, "{}", pick("IPC pipe is busy", "通信管道繁忙", "Boru meşgul")),
+            ClientError::Io(e) => match locale() {
+                Locale::En => write!(f, "Connection error: {e}"),
+                Locale::ZhCn => write!(f, "连接错误：{e}"),
+                Locale::Tr => write!(f, "Bağlantı hatası: {e}"),
+            },
+            ClientError::Protocol(e) => match locale() {
+                Locale::En => write!(f, "Unexpected response: {e}"),
+                Locale::ZhCn => write!(f, "响应格式异常：{e}"),
+                Locale::Tr => write!(f, "Beklenmeyen cevap: {e}"),
+            },
         }
     }
 }
@@ -67,13 +80,21 @@ impl PipeClient {
     }
 
     pub fn request(&mut self, req: &PipeRequest) -> Result<PipeResponse, ClientError> {
+        let closed_msg = || {
+            crate::i18n::pick("connection closed", "连接已断开", "bağlantı kapandı").to_string()
+        };
         if self.broken {
-            return Err(ClientError::Io("bağlantı kapandı".into()));
+            return Err(ClientError::Io(closed_msg()));
         }
         let mut line = serde_json::to_vec(req).map_err(|e| ClientError::Protocol(e.to_string()))?;
         if line.len() > crate::pipe::MAX_LINE {
             return Err(ClientError::Protocol(
-                "istek 64 KiB yerel iletişim sınırını aşıyor".into(),
+                crate::i18n::pick(
+                    "request exceeds the 64 KiB local IPC limit",
+                    "请求大小超过 64 KiB 本地通信上限",
+                    "istek 64 KiB yerel iletişim sınırını aşıyor",
+                )
+                .into(),
             ));
         }
         line.push(b'\n');
@@ -89,12 +110,14 @@ impl PipeClient {
             Line::TooLong => {
                 self.broken = true;
                 self.buf.clear();
-                Err(ClientError::Protocol("satır çok uzun".into()))
+                Err(ClientError::Protocol(
+                    crate::i18n::pick("line too long", "单行响应过长", "satır çok uzun").into(),
+                ))
             }
             Line::Eof => {
                 self.broken = true;
                 self.buf.clear();
-                Err(ClientError::Io("bağlantı kapandı".into()))
+                Err(ClientError::Io(closed_msg()))
             }
         }
     }
