@@ -379,8 +379,7 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
                         "Fare ayarları okundu.",
                     );
                     if started_empty {
-                        if sh.state.borrow().cfg.profiles.is_empty() && !sh.state.borrow().dirty {
-                            sh.reset_spin_inputs();
+                        if sh.state.borrow().cfg.profiles.is_empty() {
                             sh.state.borrow_mut().import_first_profile(m);
                             sh.refresh_all();
                             sh.info(ok_msg, false);
@@ -442,7 +441,9 @@ pub fn install(sh: &Rc<Shell>, win: &AppWindow) {
                             .win
                             .upgrade()
                             .is_some_and(|w| w.global::<super::ShellState>().get_page() == 1);
-                    if on_mouse_target {
+                    if on_mouse_target
+                        && mouse_spin_draft_matches(sh.pending_spin.borrow().as_ref(), &target)
+                    {
                         sh.reset_spin_inputs();
                     }
                     if change_named(sh, &target, |p| fill_from_mouse(p, m)) {

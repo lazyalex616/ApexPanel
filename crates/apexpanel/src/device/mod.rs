@@ -422,6 +422,9 @@ impl Worker {
                     self.rescan();
                 }
             }
+            DeviceCmd::CancelFirstProfile => {
+                self.need_first = false;
+            }
             DeviceCmd::Shutdown(_) => {}
         }
     }
